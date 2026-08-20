@@ -28,11 +28,15 @@ from kups.core.cell import (
     make_supercell,
     zero_gradient_cell,
 )
-from kups.core.data import Index, Table
+from kups.core.data import Index, Table, WithCache
 from kups.core.data.buffered import Buffered
 from kups.core.data.index import SupportsSorting
 from kups.core.lens import bind, lens
+from kups.core.neighborlist import UniversalNeighborlistParameters
+from kups.core.parameter_scheduler import ParameterSchedulerState
+from kups.core.potential import EMPTY, EmptyType, PotentialOut
 from kups.core.typing import (
+    DTypeLike,
     ExclusionId,
     GroupId,
     HasAtomicNumbers,
@@ -44,10 +48,16 @@ from kups.core.typing import (
     SystemId,
 )
 from kups.core.units import catalog as u
-from kups.core.utils.jax import dataclass, field, jit, key_chain
+from kups.core.utils.jax import dataclass, field, jit, key_chain, tree_map
 from kups.core.utils.kahan import KahanSummand
 from kups.core.utils.quaternion import Quaternion
 from kups.mcmc.fugacity import peng_robinson_log_fugacity
+from kups.potential.classical.blocking import BlockingSpheresParameters
+from kups.potential.classical.ewald import EwaldCache, EwaldParameters
+from kups.potential.classical.ewald.parameters import SquaredChargePerLength
+from kups.potential.classical.lennard_jones import (
+    GlobalTailCorrectedLennardJonesParameters,
+)
 
 
 class AdsorbateConfig(BaseModel):
@@ -619,6 +629,136 @@ def _expected_count(activity: units.NumberDensity, free_volume: units.Volume) ->
         Expected motif count, dimensionless.
     """
     return activity * free_volume
+
+
+@dataclass
+class MCMCParameters:
+    """Potential, neighbor-list and scheduler parameters derived from a batched state.
+
+    Every MCMC entry point (rigid GCMC, Widom, flat-histogram NVT+W) needs the
+    same derived quantities once its particle/group/system tables are unioned
+    and buffered; :func:`assemble_mcmc_parameters` computes them and the entry
+    point spreads them into its own state dataclass.
+
+    Attributes:
+        neighborlist_params: Sizing for the LJ/Ewald real-space neighbor list.
+        blocking_spheres_neighborlist_params: Sizing for the blocking-sphere
+            neighbor list (all-zero when no system defines spheres).
+        lj_parameters: Lennard-Jones parameters with a zeroed energy cache.
+        ewald_parameters: Ewald parameters with a zeroed reciprocal-space cache.
+        blocking_spheres_parameters: Per-system blocking spheres, as passed in.
+        translation_params: Translation step-width scheduler, upper-bounded by
+            half the smallest perpendicular box length.
+        rotation_params: Rotation step-width scheduler.
+        reinsertion_params: Reinsertion step-width scheduler.
+        exchange_params: Exchange (insertion/deletion) scheduler.
+    """
+
+    neighborlist_params: UniversalNeighborlistParameters
+    blocking_spheres_neighborlist_params: UniversalNeighborlistParameters
+    lj_parameters: WithCache[
+        GlobalTailCorrectedLennardJonesParameters,
+        KahanSummand[PotentialOut[EmptyType, EmptyType]],
+    ]
+    ewald_parameters: WithCache[EwaldParameters, EwaldCache[EmptyType, EmptyType]]
+    blocking_spheres_parameters: BlockingSpheresParameters
+    translation_params: Table[SystemId, ParameterSchedulerState[units.Length]]
+    rotation_params: Table[SystemId, ParameterSchedulerState[Array]]
+    reinsertion_params: Table[SystemId, ParameterSchedulerState[Array]]
+    exchange_params: Table[SystemId, ParameterSchedulerState[Array]]
+
+
+def assemble_mcmc_parameters(
+    particles: Buffered[ParticleId, MCMCParticles],
+    systems: Table[SystemId, MCMCSystems],
+    lj_parameters: GlobalTailCorrectedLennardJonesParameters,
+    blocking_spheres: BlockingSpheresParameters,
+    *,
+    ewald_epsilon_total: SquaredChargePerLength,
+    ewald_real_cutoff: units.Length,
+    buffer_particles_per_system: Table[SystemId, Array] | float,
+    reciprocal_dtype: DTypeLike = jnp.float64,
+) -> MCMCParameters:
+    """Derive the potential, neighbor-list and scheduler parameters of a batched state.
+
+    Args:
+        particles: Buffered particle table of the assembled batch.
+        systems: Per-system table (cell, temperature, fugacity).
+        lj_parameters: Lennard-Jones parameters built from the run config.
+        blocking_spheres: Per-system blocking spheres.
+        ewald_epsilon_total: Target Ewald error tolerance.
+        ewald_real_cutoff: Ewald real-space cutoff.
+        buffer_particles_per_system: Buffer slots to add to each system's
+            particle count when sizing neighbor lists, either per system or as
+            a single value shared by all systems.
+        reciprocal_dtype: Precision of Ewald structure-factor evaluations.
+
+    Returns:
+        The assembled :class:`MCMCParameters`.
+    """
+    n_sys = len(systems)
+    ewald_parameters = EwaldParameters.make(
+        particles,
+        systems,
+        epsilon_total=ewald_epsilon_total,
+        real_cutoff=ewald_real_cutoff,
+        reciprocal_dtype=reciprocal_dtype,
+    )
+    n_kvecs = ewald_parameters.reciprocal_lattice_shifts.data.shape[1]
+    buffered_counts = particles.data.system.counts + buffer_particles_per_system
+    neighborlist_params = UniversalNeighborlistParameters.estimate(
+        buffered_counts,
+        systems,
+        tree_map(units.maximum, lj_parameters.cutoff, ewald_parameters.cutoff),
+    )
+    if blocking_spheres.radii.shape[0] > 0:
+        # Systems without spheres have no radius to size from, so use the batch-wide max.
+        max_radius = Table((SystemId(0),), blocking_spheres.radii.max(keepdims=True))
+        blocking_nlist = UniversalNeighborlistParameters.estimate(
+            buffered_counts,
+            systems,
+            Table.broadcast_to(max_radius, systems),
+        )
+    else:
+        blocking_nlist = UniversalNeighborlistParameters(0, 0, 0, 0)
+    min_half_box = units.min(systems.data.cell.perpendicular_lengths) / 2
+
+    def scheduler() -> Table[SystemId, ParameterSchedulerState[Array]]:
+        return Table.arange(
+            ParameterSchedulerState.create(
+                n_sys, initial_value=jnp.array(0.1), lower_bound=jnp.array(0.0)
+            ),
+            label=SystemId,
+        )
+
+    return MCMCParameters(
+        neighborlist_params=neighborlist_params,
+        blocking_spheres_neighborlist_params=blocking_nlist,
+        lj_parameters=WithCache(
+            lj_parameters,
+            KahanSummand.init(
+                PotentialOut(
+                    Table.arange(units.zeros(n_sys, u.eV), label=SystemId),
+                    EMPTY,
+                    EMPTY,
+                )
+            ),
+        ),
+        ewald_parameters=WithCache(ewald_parameters, EwaldCache.make(n_sys, n_kvecs)),
+        blocking_spheres_parameters=blocking_spheres,
+        translation_params=Table.arange(
+            ParameterSchedulerState.create(
+                n_sys,
+                initial_value=0.1 * u.angstrom,
+                lower_bound=0.0 * u.angstrom,
+                upper_bound=min_half_box,
+            ),
+            label=SystemId,
+        ),
+        rotation_params=scheduler(),
+        reinsertion_params=scheduler(),
+        exchange_params=scheduler(),
+    )
 
 
 @jit
