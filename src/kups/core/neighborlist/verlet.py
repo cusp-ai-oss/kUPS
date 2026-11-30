@@ -66,14 +66,18 @@ from kups.core.utils.jax import dataclass, field, jit, no_jax_tracing
 def effective_build_radii(
     cutoffs: units.Length, skin: units.Length, cell: Cell[AnyPeriodicity]
 ) -> units.Length:
-    """Per-system build radius: ``cutoff + skin``, clamped to a single image.
+    """Per-system radius the margin counts on: ``cutoff + skin``, at most half a cell.
 
-    Reusing stored edges keeps exactly one periodic image per pair, so the
-    build radius must stay below half the cell's smallest perpendicular length
-    on every periodic axis — beyond that, second images enter the build sphere
-    and the reuse path would drop them. A cell that compresses mid-run thus
-    degrades to a thinner effective skin (more frequent rebuilds) instead of an
-    incomplete list. No clamp applies in vacuum.
+    The list is built at ``cutoff + skin`` and holds every image of a pair in
+    that radius, but a build excludes only the minimum image of a pair in one
+    exclusion group. Two images of a pair are at least a perpendicular cell
+    length apart, so at most one lies within half of it: counting the skin up
+    to there, the excluded image stays the minimum image while the list is
+    kept. Beyond it, motion within the skin can bring a stored image of such a
+    pair inside the cutoff as the new minimum image. The cap also keeps each
+    particle's motion since the build below half a cell, which the reader needs
+    to follow its wraps. A cell that compresses mid-run thus gets a thinner
+    effective skin and more rebuilds. Vacuum has no cap.
 
     Args:
         cutoffs: True cutoffs, ``(n_sys,)``.
@@ -81,7 +85,7 @@ def effective_build_radii(
         cell: ``(n_sys,)``-batched cell the build runs in.
 
     Returns:
-        Build radii, ``(n_sys,)``. ``radii - cutoffs`` is the effective skin.
+        Radii, ``(n_sys,)``. ``radii - cutoffs`` is the effective skin.
     """
     perp = cell.perpendicular_lengths
     limit = 0.5 * units.min(
@@ -394,32 +398,48 @@ class SkinListUpdate[State](Propagator[State]):
 
 
 @dataclass
-class _FollowWraps:
+class FollowWrapsSelector:
     """Stored pairs, with shifts that follow the wraps of their particles.
 
-    A particle at ``x`` is the build's particle at ``x + w h``, ``w`` integer:
-    its motion since the build stays below half a cell while the list is
-    complete. A pair's shift changes by the difference of its particles' ``w``.
+    A particle at ``x`` is the reference's particle at ``x + w h``, ``w``
+    integer, while it has moved less than half a cell since. A pair's shift
+    changes by the difference of its particles' ``w``.
 
     Attributes:
-        skin_list: The stored list.
+        candidates: Pairs of a search at ``reference`` and their image shifts.
+        reference: Positions and cells of that search. Positions have one row
+            per particle that ``candidates`` index.
     """
 
-    skin_list: SkinList
+    candidates: Edges[Literal[2]]
+    reference: SkinReference
 
     def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
-        stored = self.skin_list.edges
-        reference = self.skin_list.reference
-        indices = stored.indices.update_labels(ctx.edge_keys)
-        system = ctx.keys.data.system
-        built = Table(ctx.systems.keys, reference.cell.frame.materialize())[system]
-        wraps = ctx.systems.data.cell.minimum_image_shifts(
-            built.to_fractional(reference.positions) - ctx.keys.data.positions
+        stored = self.candidates
+        assert stored.indices.keys == ctx.edge_keys, (
+            "Stored edges pair other particles than those of this call."
         )
-        w = Table(ctx.keys.keys, wraps.astype(stored.shifts.dtype))[indices]
+        positions, system = ctx.keys.data.positions, ctx.keys.data.system
+        if ctx.queries is not None:
+            queries = ctx.queries.data
+            positions, system = Table.new(
+                ctx.keys.keys + ctx.queries.keys,
+                (
+                    jnp.concatenate((positions, queries.positions)),
+                    Index.concatenate(system, queries.system),
+                ),
+            ).data
+        cell = ctx.systems.data.cell
+        built = Table(ctx.systems.keys, self.reference.cell.frame.materialize())[system]
+        wraps = cell.minimum_image_shifts(
+            built.to_fractional(self.reference.positions) - positions
+        )
+        w = Table(ctx.edge_keys, wraps.astype(stored.shifts.dtype))[stored.indices]
         shifts = stored.shifts + (w[:, 1:] - w[:, :1])
+        ends = Table(ctx.edge_keys, positions)[stored.indices]
+        nearest = cell.minimum_image_shifts(ends[:, 0] - ends[:, 1])
         return CandidateBatch(
-            Edges(indices, shifts), jnp.ones((len(stored),), dtype=bool)
+            Edges(stored.indices, shifts), jnp.all(shifts[:, 0] == nearest, axis=-1)
         )
 
 
@@ -495,7 +515,9 @@ class SkinNeighborList:
         capacity = self.avg_edges.multiply(size)
         fits = len(self.skin_list.edges) <= capacity.size
         pipeline = Pipeline[Literal[2]](
-            selector=_FollowWraps(self.skin_list),
+            selector=FollowWrapsSelector(
+                self.skin_list.edges, self.skin_list.reference
+            ),
             masks=(
                 InBoundsMask(),
                 DistanceCutoffMask(cutoffs),
