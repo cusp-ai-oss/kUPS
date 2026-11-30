@@ -645,9 +645,8 @@ class ResetOnErrorPropagator[State](Propagator[State]):
     def __call__(self, key: Array, state: State) -> State:
         new_state = self.propagator(key, state)
         mask = check_assertions(jax.tree.leaves(new_state)[0])
-        # WORKAROUND: https://github.com/cusp-ai-oss/kUPS/issues/583
-        # A leaf the step may replace is otherwise selected against its old
-        # value, one copy per step. A kept leaf is the same array on both sides.
+        # A kept leaf is the same array on both sides, so the select skips it
+        # instead of copying it at every step.
         old_state = self.keep.set(state, self.keep.get(new_state))
         return where_broadcast_last(mask, new_state, old_state)
 
