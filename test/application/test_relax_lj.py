@@ -37,7 +37,11 @@ from kups.application.relaxation.streaming import (
     Structure,
     run_streaming_relax,
 )
-from kups.application.simulations.potentials import LjPotentialConfig
+from kups.application.simulations.potentials import (
+    EwaldConfig,
+    LjEwaldPotentialConfig,
+    LjPotentialConfig,
+)
 from kups.application.simulations.relax import Config, run
 from kups.application.utils.particles import particles_from_ase
 from kups.core import units
@@ -283,6 +287,17 @@ class TestAbortedRun:
         ordinal, _, _ = _streamed(aborted[0])
         assert 1 in ordinal[-1]  # still in its slot when the run stopped
         assert list(analyze_streaming_relax_file(aborted[0])) == [0]
+
+
+def test_lj_ewald_is_not_a_relax_backend() -> None:
+    """Its Ewald parameters belong to the input systems; a slot changes its structure."""
+    lj = _config(_tmp_h5(), "unused")
+    potential = LjEwaldPotentialConfig(
+        **lj.potential.model_dump(exclude={"backend"}),
+        ewald=EwaldConfig(real_cutoff="5 angstrom", precision=1e-6),
+    )
+    with pytest.raises(pydantic.ValidationError, match="lj_ewald"):
+        Config(run=lj.run, potential=potential, inp_files=lj.inp_files)
 
 
 @pytest.mark.parametrize("batch_size", [0, -1])

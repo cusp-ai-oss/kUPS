@@ -12,10 +12,13 @@ import pytest
 
 from kups.application.md.data import MdParameters, MdRunConfig, MdState
 from kups.application.simulations import md
-from kups.application.simulations.mcmc_rigid import EwaldConfig
 from kups.application.simulations.md import Config, run
-from kups.application.simulations.potentials import LjEwaldPotentialConfig
+from kups.application.simulations.potentials import (
+    EwaldConfig,
+    LjEwaldPotentialConfig,
+)
 from kups.application.utils.propagate import make_cycle_function
+from kups.core.potential import summed_terms
 from kups.core.propagator import LoopPropagator, Propagator, propagate_and_fix
 from test.units import EV, A
 
@@ -116,6 +119,22 @@ def test_mesh_and_direct_sum_give_the_same_steps(monkeypatch: pytest.MonkeyPatch
     assert abs(energies[0][0] - energies[0][1]) > 1e-3
     np.testing.assert_allclose(energies[0], energies[1], rtol=1e-6)
     np.testing.assert_allclose(positions[0], positions[1], atol=1e-7)
+
+
+def test_both_pair_terms_share_one_pass(monkeypatch: pytest.MonkeyPatch):
+    """Lennard-Jones and the real-space Coulomb term are one of four summed terms."""
+    built = []
+
+    def record(state_lens, integrator, potential):
+        built.append(potential)
+        return None, None
+
+    monkeypatch.setattr(md, "make_md_propagator", record)
+    monkeypatch.setattr(md, "make_cycle_function", lambda propagator: None)
+    monkeypatch.setattr(md, "propagate_and_fix", lambda step, key, state: state)
+    monkeypatch.setattr(md, "run_md", lambda *args: None)
+    run(_config("pme", _salt_cif(0.4)))
+    assert len(summed_terms(built[0])) == 4
 
 
 def test_run_writes_a_trajectory():

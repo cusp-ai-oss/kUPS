@@ -36,9 +36,8 @@ from kups.application.md.data import (
 from kups.application.md.simulation import make_md_propagator, run_md
 from kups.application.potential.filter import POSITIONS_AND_CELL
 from kups.application.simulations.potentials import (
-    LjEwaldPotentialConfig,
     MaceConfig,
-    MdPotentialConfig,
+    PotentialConfig,
     TojaxPotentialConfig,
     UmaConfig,
 )
@@ -49,6 +48,7 @@ from kups.core.neighborlist import UniversalNeighborlistParameters
 from kups.core.propagator import propagate_and_fix
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import key_chain
+from kups.potential.common.graph import merge_graph_pair_potentials
 
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_enable_x64", True)
@@ -66,7 +66,7 @@ class Config(BaseModel):
 
     run: MdRunConfig
     md: MdParameters
-    potential: MdPotentialConfig
+    potential: PotentialConfig
     inp_files: tuple[str | Path, ...]
 
 
@@ -86,20 +86,8 @@ def run(config: Config) -> None:
         all_systems.append(systems_i)
     particles, systems = Table.union(all_particles, all_systems)
 
-    if isinstance(config.potential, LjEwaldPotentialConfig):
-        potential, cutoff = config.potential.build(
-            state_lens,
-            POSITIONS_AND_CELL,
-            particles,
-            systems,
-        )
-    else:
-        potential, cutoff = config.potential.build(
-            state_lens,
-            POSITIONS_AND_CELL,
-        )
-    evaluate_forces, propagator = make_md_propagator(
-        state_lens, config.md.integrator, potential
+    potential, cutoff = config.potential.build(
+        state_lens, POSITIONS_AND_CELL, particles, systems
     )
 
     base = 1 if isinstance(config.potential, TojaxPotentialConfig) else 2
@@ -112,6 +100,10 @@ def run(config: Config) -> None:
         systems=systems,
         neighborlist_params=neighborlist_params,
         step=jnp.array([0]),
+    )
+    potential = merge_graph_pair_potentials(potential, state)
+    evaluate_forces, propagator = make_md_propagator(
+        state_lens, config.md.integrator, potential
     )
     state = propagate_and_fix(make_cycle_function(evaluate_forces), next(chain), state)
     run_md(next(chain), propagator, state, config.run)

@@ -17,7 +17,7 @@ from kups.application.mcmc.data import (
     BlockingSphereConfig,
     HostConfig,
 )
-from kups.application.simulations.mcmc_rigid import EwaldConfig, LJConfig
+from kups.application.simulations.mcmc_rigid import LJConfig
 from kups.application.simulations.mcmc_widom import (
     Config,
     WidomRunConfig,
@@ -26,6 +26,7 @@ from kups.application.simulations.mcmc_widom import (
     make_propagator,
     run,
 )
+from kups.application.simulations.potentials import EwaldConfig
 from kups.core.propagator import Propagator
 from kups.core.units import testing
 from test.units import EV, A
