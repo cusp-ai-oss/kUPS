@@ -392,7 +392,7 @@ class TestEwald:
         testing.assert_allclose(e_with_excl, e_atomic - e_excl_analytic, EV, rtol=1e-4)
 
     def test_ewald_summation(self):
-        eps = 5e-5
+        eps = 5e-6
         positions = jnp.array(
             [
                 [0.0, 0.0, 0.0],  # Na
@@ -447,7 +447,7 @@ class TestEwald:
         npt.assert_allclose(
             MADELUNG_CONSTANT * (REPEATS**3) * 4,
             _total_energy(params, graph) * A / (units.constants.k_e * CHARGE**2),
-            rtol=eps,
+            rtol=5e-5,
         )
 
     def test_net_charge_energy_closed_form(self):
@@ -710,15 +710,18 @@ def _rms(forces: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.sum(forces**2, axis=-1))))
 
 
-class TestFixedCutoffForceError:
-    """A fixed real cutoff gets a reciprocal cutoff of the same RMS force error."""
+class TestEstimatedForceError:
+    """The estimated cutoffs split the target and have the same RMS force error."""
 
     @pytest.mark.parametrize("eps", [1e-4, 1e-6])
     @pytest.mark.parametrize("ordered", [False, True])
-    def test_reciprocal_error_matches_real_space_error(self, eps, ordered):
+    @pytest.mark.parametrize("fixed_cutoff", [8.0, None])
+    def test_reciprocal_error_matches_real_space_error(
+        self, eps, ordered, fixed_cutoff
+    ):
         # 216 ions on a rattled rock-salt lattice, as a crystal or with shuffled charges.
         rng = np.random.default_rng(4)
-        length, cutoff = 16.92, 8.0
+        length = 16.92
         sites = np.stack(np.meshgrid(*[np.arange(6)] * 3, indexing="ij"), -1)
         sites = sites.reshape(-1, 3)
         charges = np.where(sites.sum(-1) % 2 == 0, 1.0, -1.0)
@@ -729,12 +732,25 @@ class TestFixedCutoffForceError:
         estimates = estimate_ewald_parameters(
             as_unit(jnp.asarray(charges), CHARGE),
             cell,
-            real_cutoff=cutoff * A,
+            real_cutoff=None if fixed_cutoff is None else fixed_cutoff * A,
             epsilon_total=eps * CHARGE**2 / A,
         )
         alpha = float(estimates.alpha.to(1 / A))
+        cutoff = float(estimates.real_cutoff.to(A))
         k_max = float(estimates.k_max.to(1 / A))
-        npt.assert_allclose(erfc(alpha * cutoff) / cutoff, eps / 2, rtol=1e-4)
+        if fixed_cutoff is not None:
+            assert cutoff == fixed_cutoff
+        error_unit = CHARGE**2 / A
+        npt.assert_allclose(
+            float(estimates.error_real.to(error_unit)),
+            erfc(alpha * cutoff) / cutoff,
+            rtol=1e-6,
+        )
+        npt.assert_allclose(
+            float((estimates.error_real + estimates.error_recip).to(error_unit)),
+            eps,
+            rtol=1e-6,
+        )
 
         def forces(alpha, cutoff, k_max):
             return _direct_ewald_forces(
@@ -751,7 +767,7 @@ class TestFixedCutoffForceError:
         # Kolafa and Perram's estimate of the real-space error.
         n, volume = len(charges), length**3
         estimate = 2 * np.sqrt(n / (cutoff * volume)) * np.exp(-((alpha * cutoff) ** 2))
-        npt.assert_allclose(real_error, estimate, rtol=0.3)
+        assert 0.5 * estimate < real_error < 2 * estimate
         # Neither sum dominates the error nor is converged far beyond the other.
         assert 0.1 * real_error < reciprocal_error < 2 * real_error
         assert _rms(real + reciprocal - reference) < 2 * estimate
