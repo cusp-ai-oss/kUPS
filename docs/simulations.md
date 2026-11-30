@@ -74,6 +74,8 @@ The HDF5 file has one record per step; [`StreamingRelaxStepData`][kups.applicati
 - **L-BFGS** — limited-memory quasi-Newton method. Fast convergence near the minimum.
 - Stateless **Optax** transforms (`scale`, `sgd`, ...) chain with them. Transforms that keep state, such as `scale_by_adam`, are rejected: their state cannot be reset when a slot changes structure.
 
+Atoms fixed in the input file stay in place: ASE `FixAtoms`, extxyz `move_mask` and POSCAR selective dynamics (`F F F`) are read, and with `optimize_cell` fixed atoms keep their fractional coordinates as the cell relaxes. Their forces are logged unchanged but do not count towards convergence. Constraints on single components, or of any other kind, are rejected.
+
 ### Streaming batches as a library
 
 `kups_relax` calls
