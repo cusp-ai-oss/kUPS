@@ -11,6 +11,7 @@ import ase.io
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pydantic
 import pytest
 from ase.calculators.lj import LennardJones
 
@@ -167,6 +168,13 @@ def test_skin_does_not_change_the_trajectory(monkeypatch: pytest.MonkeyPatch) ->
         assert np.abs(reference - built_at).max() > 0, "the list was never built again"
     assert np.abs(finals[1] - reference).max() > 0, "the list was built at every step"
     np.testing.assert_allclose(finals[1], finals[0], rtol=1e-9, atol=1e-9)
+
+
+def test_negative_skin_is_rejected() -> None:
+    """A negative skin would list fewer pairs than the cutoff needs."""
+    md = _config(_tmp_h5(), "unused").md
+    with pytest.raises(pydantic.ValidationError, match="skin"):
+        MdParameters(**{**md.model_dump(), "skin": "-0.5 angstrom"})
 
 
 def test_step_repairs_a_skin_list_too_small_to_rebuild(
