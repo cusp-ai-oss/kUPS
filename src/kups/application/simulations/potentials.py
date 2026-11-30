@@ -7,7 +7,8 @@ A discriminated [PotentialConfig][kups.application.simulations.potentials.Potent
 selects a force field; each config's ``build`` constructs the corresponding
 [Potential][kups.core.potential.Potential] directly with its parameters (so the
 parameters need not live on the simulation state) and returns the per-system
-cutoff used to size the neighbor list.
+cutoff used to size the neighbor list. Every ``build`` accepts the loaded
+particles and systems; only ``lj_ewald`` reads them.
 
 The torch backends (MACE/UMA) import torch lazily inside ``build`` so importing
 this module never requires the optional ``torch`` dependency.
@@ -16,40 +17,50 @@ this module never requires the optional ``torch`` dependency.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from kups.application.potential.classical.ewald import make_ewald_from_state
 from kups.application.potential.classical.lennard_jones import (
     IsLJGraphState,
     make_lennard_jones_from_state,
-)
-from kups.application.potential.classical.lennard_jones_ewald import (
-    IsLJEwaldGraphState,
-    make_lennard_jones_ewald_from_state,
 )
 from kups.application.potential.mliap.tojax import (
     IsTojaxedGraphState,
     make_tojaxed_from_state,
 )
-from kups.application.simulations.mcmc_rigid import EwaldConfig
 from kups.application.utils.data import Scalar
 from kups.application.utils.path import get_model_path
 from kups.core import units
 from kups.core.cell import Periodic3D
 from kups.core.data import Table
-from kups.core.geometry import Geometry, PositionsAndCell
-from kups.core.lens import Lens
-from kups.core.neighborlist import AdaptiveNeighborList, NeighborListFactory
+from kups.core.geometry import Geometry, PositionsAndCell, position_and_cell_idx_view
+from kups.core.lens import Lens, const_lens
+from kups.core.neighborlist import (
+    AdaptiveNeighborList,
+    IsNeighborListState,
+    IsUniversalNeighborlistParams,
+    NeighborListFactory,
+)
 from kups.core.patch import Patch
-from kups.core.potential import EmptyType, Potential
-from kups.core.typing import HasCell, ParticleId, SystemId
+from kups.core.potential import EMPTY_LENS, EmptyType, Potential, sum_potentials
+from kups.core.typing import HasCell, IsState, ParticleId, SystemId
+from kups.core.units import catalog as u
 from kups.potential.classical.ewald import (
     EwaldParameters,
+    EwaldPotential,
     IsEwaldPointData,
     PMEParameters,
+    make_pme_potential,
 )
-from kups.potential.classical.lennard_jones import LennardJonesParameters, MixingRule
+from kups.potential.classical.ewald.parameters import SquaredChargePerLength
+from kups.potential.classical.lennard_jones import (
+    IsLJGraphParticles,
+    LennardJonesParameters,
+    MixingRule,
+)
+from kups.potential.common.graph import POINTCLOUD_GEOMETRY
 from kups.potential.mliap.tojax import TojaxedMliap
 
 if TYPE_CHECKING:
@@ -88,6 +99,8 @@ class LjPotentialConfig(BaseModel):
         self,
         state_lens: Lens[State, Focus],
         gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+        particles: object = None,
+        systems: object = None,
         neighborlist_factory: NeighborListFactory[
             Focus
         ] = AdaptiveNeighborList.from_state,
@@ -105,6 +118,35 @@ class LjPotentialConfig(BaseModel):
             neighborlist_factory=neighborlist_factory,
         )
         return potential, params.cutoff
+
+
+class EwaldConfig(BaseModel):
+    """Ewald summation configuration.
+
+    Attributes:
+        real_cutoff: Real-space cutoff.
+        precision: Target Ewald error in e²/Å.
+    """
+
+    real_cutoff: Annotated[units.Length, Scalar]
+    precision: float
+
+    @property
+    def epsilon_total(self) -> SquaredChargePerLength:
+        """The target error as a quantity."""
+        return self.precision * u.e**2 / u.angstrom
+
+
+class IsLJEwaldParticles(IsLJGraphParticles, IsEwaldPointData, Protocol):
+    """Particle data of both potentials: labels, charges and neighbor-list indices."""
+
+
+class IsLJEwaldGraphState(
+    IsState[IsLJEwaldParticles, HasCell[Periodic3D]],
+    IsNeighborListState[IsUniversalNeighborlistParams],
+    Protocol,
+):
+    """Particles, systems and neighbor-list capacities for both potentials."""
 
 
 class LjEwaldPotentialConfig(BaseModel):
@@ -135,7 +177,7 @@ class LjEwaldPotentialConfig(BaseModel):
             Focus
         ] = AdaptiveNeighborList.from_state,
     ) -> BuiltPotential[State]:
-        """Build both potentials with their parameters bound in.
+        """Build the sum of both potentials with their parameters bound in.
 
         Screening, cutoffs and the mesh are estimated once from ``particles``
         and ``systems``, the loaded input. They do not follow a changing cell.
@@ -157,13 +199,34 @@ class LjEwaldPotentialConfig(BaseModel):
         ewald = make(
             particles, systems, self.ewald.epsilon_total, self.ewald.real_cutoff
         )
-        potential = make_lennard_jones_ewald_from_state(
-            state_lens,
-            lennard_jones=lj,
-            ewald=ewald,
-            gradient=gradient,
-            neighborlist_factory=neighborlist_factory,
+        factory: NeighborListFactory[Any] = neighborlist_factory
+        lennard_jones = make_lennard_jones_from_state(
+            state_lens, parameters=lj, gradient=gradient, neighborlist_factory=factory
         )
+        coulomb: EwaldPotential[
+            State, PositionsAndCell[units.Force], EmptyType, Patch[Any]
+        ]
+        match ewald:
+            case EwaldParameters():
+                coulomb = make_ewald_from_state(
+                    state_lens,
+                    parameters=ewald,
+                    gradient=gradient,
+                    neighborlist_factory=factory,
+                )
+            case PMEParameters():
+                point_gradient: Any = POINTCLOUD_GEOMETRY.nest(gradient)
+                coulomb = make_pme_potential(
+                    state_lens.focus(lambda x: x.particles),
+                    state_lens.focus(lambda x: x.systems),
+                    lambda s: factory(state_lens(s), ewald.cutoff),
+                    const_lens(ewald),
+                    point_gradient,
+                    EMPTY_LENS,
+                    EMPTY_LENS,
+                    patch_idx_view=position_and_cell_idx_view,
+                )
+        potential = sum_potentials(lennard_jones, coulomb)
         cutoff = units.maximum(
             Table.broadcast_to(lj.cutoff, ewald.cutoff).data, ewald.cutoff.data
         )
@@ -180,6 +243,8 @@ class TojaxPotentialConfig(BaseModel):
         self,
         state_lens: Lens[State, Focus],
         gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+        particles: object = None,
+        systems: object = None,
         neighborlist_factory: NeighborListFactory[
             Focus
         ] = AdaptiveNeighborList.from_state,
@@ -207,6 +272,8 @@ class MaceConfig(BaseModel):
         self,
         state_lens: Lens[State, Focus],
         gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+        particles: object = None,
+        systems: object = None,
         neighborlist_factory: NeighborListFactory[
             Focus
         ] = AdaptiveNeighborList.from_state,
@@ -243,6 +310,8 @@ class UmaConfig(BaseModel):
         self,
         state_lens: Lens[State, Focus],
         gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+        particles: object = None,
+        systems: object = None,
         neighborlist_factory: NeighborListFactory[
             Focus
         ] = AdaptiveNeighborList.from_state,
@@ -267,13 +336,14 @@ class UmaConfig(BaseModel):
         return potential, model.cutoff
 
 
-type PotentialConfig = Annotated[
+# ``kups_relax`` builds its potential before it loads a structure, so it takes
+# only the backends that do not read the input.
+type InputFreePotentialConfig = Annotated[
     LjPotentialConfig | TojaxPotentialConfig | MaceConfig | UmaConfig,
     Field(discriminator="backend"),
 ]
 
-# ``kups_md`` builds its potential from the loaded input, as Ewald needs.
-type MdPotentialConfig = Annotated[
+type PotentialConfig = Annotated[
     LjPotentialConfig
     | LjEwaldPotentialConfig
     | TojaxPotentialConfig

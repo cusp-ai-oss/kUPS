@@ -48,6 +48,7 @@ from kups.application.potential.classical.lennard_jones import (
     make_lennard_jones_tail_correction_from_state,
 )
 from kups.application.potential.filter import POSITIONS_AND_CELL
+from kups.application.simulations.potentials import EwaldConfig
 from kups.application.utils.data import Scalar
 from kups.application.utils.propagate import make_cycle_function
 from kups.core import units
@@ -117,7 +118,6 @@ from kups.potential.classical.ewald import (
     EwaldParameters,
     ewald_short_range_pair,
 )
-from kups.potential.classical.ewald.parameters import SquaredChargePerLength
 from kups.potential.classical.lennard_jones import (
     GlobalTailCorrectedLennardJonesParameters,
     MixingRule,
@@ -168,23 +168,6 @@ class LJConfig(BaseModel):
             mixing_rule=self.mixing_rule,
             tail_correction=self.tail_correction,
         )
-
-
-class EwaldConfig(BaseModel):
-    """Ewald summation configuration.
-
-    Attributes:
-        real_cutoff: Real-space cutoff.
-        precision: Target Ewald error in e²/Å.
-    """
-
-    real_cutoff: Annotated[units.Length, Scalar]
-    precision: float
-
-    @property
-    def epsilon_total(self) -> SquaredChargePerLength:
-        """The target error as a quantity."""
-        return self.precision * u.e**2 / u.angstrom
 
 
 class Config(BaseModel):
