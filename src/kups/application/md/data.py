@@ -12,7 +12,7 @@ import ase
 import jax
 import jax.numpy as jnp
 from jax import Array
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from kups.application.utils.data import Scalar
 from kups.application.utils.particles import (
@@ -281,6 +281,13 @@ class MdParameters(BaseModel):
     """Verlet skin of the neighbor list. Pairs within cutoff + skin are listed
     once and listed again when motion could have brought a missing pair within
     the cutoff. The skin changes speed, not results."""
+
+    @field_validator("skin")
+    @classmethod
+    def _skin_is_not_negative(cls, skin: units.Length) -> units.Length:
+        if skin < units.zeros_like(skin):
+            raise ValueError("skin must not be negative: pairs would be missed.")
+        return skin
 
 
 def md_state_from_particles_and_cell(
