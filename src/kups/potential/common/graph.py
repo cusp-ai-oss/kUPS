@@ -15,10 +15,12 @@ Key components:
 - **[HyperGraph][kups.potential.common.graph.HyperGraph]**: Point cloud with typed edges
 - **[GraphConstructor][kups.potential.common.graph.GraphConstructor]**: Builds graphs from a degree-parametrized neighbor list
 - **[GraphInputConstructor][kups.potential.common.graph.GraphInputConstructor]**: Full or incremental potential inputs
+- **[merge_graph_pair_potentials][kups.potential.common.graph.merge_graph_pair_potentials]**: One pass over the neighbors for the pair terms of a sum
 """
 
 from __future__ import annotations
 
+from operator import itemgetter
 from typing import (
     Any,
     Generic,
@@ -32,24 +34,34 @@ from typing import (
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index, Table, WithIndices
+from kups.core.data.index import SupportsSorting
 from kups.core.geometry import Geometry, PositionsAndSystemIndex
 from kups.core.lens import Lens, View, bind, lens
 from kups.core.neighborlist import Edges, NeighborList, NeighborListPoints
 from kups.core.patch import IdPatch, Patch, Probe, WithPatch
+from kups.core.potential import Potential, sum_potentials, summed_terms
 from kups.core.typing import (
+    ExclusionId,
     HasCell,
     HasPositionsAndSystemIndex,
+    InclusionId,
     ParticleId,
     SystemId,
 )
 from kups.core.utils.jax import astype_floating, dataclass, field, jit, tree_map
-from kups.potential.common.energy import InputConstructor
-from kups.potential.common.pair import PairBatch, PairTerm
+from kups.potential.common.energy import (
+    FullSumComposer,
+    InputConstructor,
+    LocalSumComposer,
+    PotentialFromEnergy,
+)
+from kups.potential.common.pair import PairBatch, PairEnergy, PairEnergySum, PairTerm
 
 Params = TypeVar("Params", covariant=True)
 Part = TypeVar("Part", covariant=True, bound=HasPositionsAndSystemIndex)
@@ -397,3 +409,251 @@ class GraphInputConstructor[
             self.parameter_view(state),
             self.graph_constructor(state, patch, old_graph=old_input),
         )
+
+
+@dataclass
+class _SharedPoints:
+    """Neighbor-list fields of merged pair terms, with each term's own particles."""
+
+    positions: units.Length
+    system: Index[SystemId]
+    inclusion: Index[InclusionId]
+    exclusion: Index[ExclusionId]
+    parts: tuple[NeighborListPoints, ...]
+
+
+class _GraphPair[State, Gradients, Hessians, Ptch: Patch[Any]](NamedTuple):
+    """A summed term that evaluates one pair energy on a full graph."""
+
+    potential: PotentialFromEnergy[State, Any, Gradients, Hessians, Ptch]
+    composer: LocalSumComposer[State, Any, Ptch] | FullSumComposer[State, Any, Ptch]
+    constructor: GraphInputConstructor[State, Ptch, Any, Any, Literal[2], Any]
+    pair: PairEnergy[Any, Any, Any]
+
+
+def _graph_pair[State, Gradients, Hessians, Ptch: Patch[Any]](
+    term: Potential[State, Gradients, Hessians, Ptch],
+) -> _GraphPair[State, Gradients, Hessians, Ptch] | None:
+    """Read ``term`` as a graph pair energy without probe, cache or difference."""
+    if not isinstance(term, PotentialFromEnergy) or term.cache_lens is not None:
+        return None
+    energy, composer = term.energy_fn, term.composer
+    if not isinstance(energy, GraphPairEnergy) or not isinstance(
+        energy.pair, PairEnergy
+    ):
+        return None
+    if isinstance(composer, LocalSumComposer):
+        if composer.difference is not None:
+            return None
+    elif not isinstance(composer, FullSumComposer):
+        return None
+    constructor = composer.constructor
+    if (
+        not isinstance(constructor, GraphInputConstructor)
+        or constructor.graph_constructor.probe is not None
+    ):
+        return None
+    return _GraphPair(term, composer, constructor, energy.pair)
+
+
+def _equal(a: object, b: object) -> bool:
+    return jax.tree.structure(a) == jax.tree.structure(b) and all(
+        bool(jnp.array_equal(x, y))
+        for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
+    )
+
+
+def _groups_in_systems[K: SupportsSorting](
+    system: Index[SystemId], group: Index[K]
+) -> np.ndarray:
+    """Number the (system, group) pairs of the particles."""
+    pairs = np.stack(
+        [system.indices_in(system.keys), group.indices_in(group.keys)], axis=1
+    )
+    return np.unique(pairs, axis=0, return_inverse=True)[1].reshape(-1)
+
+
+def _same_partition(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two labelings put the same particles together."""
+    joint = len(np.unique(np.stack([a, b], axis=1), axis=0))
+    return joint == len(np.unique(a)) == len(np.unique(b))
+
+
+def _reads_same_graph[State, Gradients, Hessians, Ptch: Patch[Any]](
+    a: _GraphPair[State, Gradients, Hessians, Ptch],
+    b: _GraphPair[State, Gradients, Hessians, Ptch],
+    state: State,
+) -> bool:
+    """Whether two pair terms see the same edges and differentiate the same input."""
+    if type(a.composer) is not type(b.composer):
+        return False
+    idx_views = a.potential.patch_idx_view, b.potential.patch_idx_view
+    if (idx_views[0] is None) != (idx_views[1] is None):
+        return False
+    inputs: list[GraphPotentialInput[Any, Any, Any, Literal[2]]] = []
+    for term in (a, b):
+        graph = term.constructor.graph_constructor
+        particles = graph.particles(state)
+        no_edges = Edges[Literal[2]](
+            Index(particles.keys, jnp.zeros((0, 2), dtype=int)), jnp.zeros((0, 1, 3))
+        )
+        inputs.append(
+            GraphPotentialInput(
+                term.constructor.parameter_view(state),
+                HyperGraph(particles, graph.systems(state), no_edges),
+            )
+        )
+    graph_a, graph_b = inputs[0].graph, inputs[1].graph
+    points_a, points_b = graph_a.particles.data, graph_b.particles.data
+    if graph_a.particles.keys != graph_b.particles.keys:
+        return False
+    for group_a, group_b in (
+        (points_a.inclusion, points_b.inclusion),
+        (points_a.exclusion, points_b.exclusion),
+    ):
+        if not _same_partition(
+            _groups_in_systems(points_a.system, group_a),
+            _groups_in_systems(points_b.system, group_b),
+        ):
+            return False
+    gradients_a = a.potential.gradient_lens.get(inputs[0])
+    gradients_b = b.potential.gradient_lens.get(inputs[1])
+    return (
+        _equal(points_a.positions, points_b.positions)
+        and _equal(points_a.system, points_b.system)
+        and _equal(
+            graph_a.systems.map_data(lambda s: s.cell),
+            graph_b.systems.map_data(lambda s: s.cell),
+        )
+        and _equal(gradients_a, gradients_b)
+        and _equal(
+            a.potential.hessian_lens.get(gradients_a),
+            b.potential.hessian_lens.get(gradients_b),
+        )
+        and _equal(
+            a.potential.hessian_idx_view(state), b.potential.hessian_idx_view(state)
+        )
+        and (
+            idx_views[0] is None
+            or idx_views[1] is None
+            or _equal(idx_views[0](state), idx_views[1](state))
+        )
+    )
+
+
+def _merge[State, Gradients, Hessians, Ptch: Patch[Any]](
+    terms: list[_GraphPair[State, Gradients, Hessians, Ptch]], state: State
+) -> Potential[State, Gradients, Hessians, Ptch] | None:
+    """One pair pass for ``terms``, or ``None`` if no term's cutoff covers the others."""
+    first = terms[0].potential
+    systems_view = terms[0].constructor.graph_constructor.systems
+    systems = systems_view(state)
+    cutoffs = [
+        Table.broadcast_to(
+            term.pair.cutoffs(term.constructor.parameter_view(state)), systems
+        ).data
+        for term in terms
+    ]
+    widest = [
+        term
+        for term, cutoff in zip(terms, cutoffs, strict=True)
+        if all(bool(jnp.all(cutoff >= other)) for other in cutoffs)
+    ]
+    if not widest:
+        return None
+
+    def particles(s: State) -> Table[ParticleId, _SharedPoints]:
+        tables = [term.constructor.graph_constructor.particles(s) for term in terms]
+        data = tables[0].data
+        return tables[0].set_data(
+            _SharedPoints(
+                data.positions,
+                data.system,
+                data.inclusion,
+                data.exclusion,
+                tuple(table.data for table in tables),
+            )
+        )
+
+    def part(k: int) -> View[_SharedPoints, NeighborListPoints]:
+        # Features read the differentiated positions, as in the term's own pass.
+        return lambda shared: bind(shared.parts[k], lambda p: p.positions).set(
+            shared.positions
+        )
+
+    constructor = GraphInputConstructor(
+        GraphConstructor(
+            particles,
+            systems_view,
+            widest[0].constructor.graph_constructor.neighborlist,
+            None,
+        ),
+        lambda s: tuple(term.constructor.parameter_view(s) for term in terms),
+    )
+    pair_sum = PairEnergySum(
+        tuple(
+            term.pair.with_particles(part(k)).with_parameters(itemgetter(k))
+            for k, term in enumerate(terms)
+        )
+    )
+    return PotentialFromEnergy(
+        energy_fn=GraphPairEnergy(pair_sum),
+        composer=bind(terms[0].composer, lambda c: c.constructor).set(constructor),
+        gradient_lens=first.gradient_lens,
+        hessian_lens=first.hessian_lens,
+        hessian_idx_view=first.hessian_idx_view,
+        cache_lens=None,
+        patch_idx_view=first.patch_idx_view,
+    )
+
+
+def merge_graph_pair_potentials[State, Gradients, Hessians, Ptch: Patch[Any]](
+    potential: Potential[State, Gradients, Hessians, Ptch], state: State
+) -> Potential[State, Gradients, Hessians, Ptch]:
+    """Evaluate the graph pair terms of a sum in one pass over the neighbors.
+
+    Collects ``GraphPairEnergy`` terms from nested sums and replaces those that
+    read the same graph by one ``PairEnergySum``. It uses the neighbor list of
+    the term with the largest cutoff; each term keeps its own cutoff and
+    parameters. The sum, its gradients and its Hessians do not change.
+
+    Terms read the same graph if, on ``state``, their particles have the same
+    positions and systems, the same inclusion and exclusion groups within each
+    system, equal cells, and they differentiate the same values. A term with
+    other groups keeps its own pass, as do terms with a probe or a cache and
+    terms of which none has the largest cutoff in every system. The groups
+    must not change after this call.
+
+    Args:
+        potential: A potential, usually a sum.
+        state: A state the potential can be evaluated on.
+
+    Returns:
+        The sum with merged pair terms, or ``potential`` if nothing merges.
+    """
+    terms = summed_terms(potential)
+    groups: list[list[tuple[int, _GraphPair[State, Gradients, Hessians, Ptch]]]] = []
+    for i, term in enumerate(terms):
+        pair = _graph_pair(term)
+        if pair is None:
+            continue
+        for group in groups:
+            if _reads_same_graph(group[0][1], pair, state):
+                group.append((i, pair))
+                break
+        else:
+            groups.append([(i, pair)])
+    merged: dict[int, Potential[State, Gradients, Hessians, Ptch]] = {}
+    dropped: set[int] = set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        one_pass = _merge([pair for _, pair in group], state)
+        if one_pass is not None:
+            merged[group[0][0]] = one_pass
+            dropped.update(i for i, _ in group[1:])
+    if not merged:
+        return potential
+    return sum_potentials(
+        *(merged.get(i, term) for i, term in enumerate(terms) if i not in dropped)
+    )
