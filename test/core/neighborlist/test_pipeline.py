@@ -107,7 +107,7 @@ class TestPipelineComposition:
         candidates = make_edges(jnp.array([0, 0]), jnp.array([1, 2]), n_particles=3)
         systems, cutoffs = systems_from_lvecs(jnp.eye(3)[None] * 10.0, jnp.array([1.5]))
         pipeline = Pipeline[Literal[2]](
-            selector=PrecomputedEdgesSelector(candidates, recompute_mic_shifts=True),
+            selector=PrecomputedEdgesSelector(candidates),
             masks=(DistanceCutoffMask(cutoffs=cutoffs),),
             compactor=MaskOnlyCompactor(),
         )

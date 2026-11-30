@@ -13,11 +13,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import numpy.testing as npt
+import pytest
 
 from kups.core import units
 from kups.core.capacity import FixedCapacity
 from kups.core.cell import PeriodicCell, TriclinicFrame
-from kups.core.neighborlist import RefineCutoffNeighborList, RefineMaskNeighborList
+from kups.core.lens import identity_lens
+from kups.core.neighborlist import (
+    AdaptiveNeighborList,
+    RefineCutoffNeighborList,
+    RefineMaskNeighborList,
+    SkinReference,
+    UniversalNeighborlistParameters,
+)
 from kups.core.units import testing
 from test.units import A
 
@@ -49,6 +57,12 @@ class TestRefineCutoffNeighborList:
     ):
         return make_edges(lh_indices, rh_indices, n_particles, shifts)
 
+    def _reference(self, positions, lattice=1000.0, n_systems=1):
+        """Geometry the candidates come from: positions in Angstrom, cubic cells."""
+        vectors = jnp.eye(3)[None].repeat(n_systems, axis=0) * lattice * A
+        cell = PeriodicCell(TriclinicFrame.from_matrix(vectors))
+        return SkinReference(positions * A, cell)
+
     def test_basic_refinement(self):
         """Test basic edge refinement with simple candidate edges."""
         lh_positions = jnp.array(
@@ -64,6 +78,7 @@ class TestRefineCutoffNeighborList:
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(10),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -102,6 +117,7 @@ class TestRefineCutoffNeighborList:
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(positions, 3.0),
             avg_edges=FixedCapacity(10),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -121,12 +137,13 @@ class TestRefineCutoffNeighborList:
 
         lh_indices = jnp.array([0, 1])
         rh_indices = jnp.array([0, 1])
-        candidates = self._create_candidate_edges(lh_indices, rh_indices)
+        candidates = self._create_candidate_edges(lh_indices, rh_indices, n_particles=3)
 
         cutoffs = jnp.array([1.1]) * A
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(10),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -167,6 +184,7 @@ class TestRefineCutoffNeighborList:
         )
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(4),
             cutoffs=cutoff_table(jnp.array([1.0]) * A),
         )
@@ -202,6 +220,9 @@ class TestRefineCutoffNeighborList:
         )
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(
+                jnp.concatenate((lh_positions, rh.data.positions.to(A)))
+            ),
             avg_edges=FixedCapacity(4),
             cutoffs=cutoff_table(jnp.array([1.0]) * A),
         )
@@ -237,6 +258,7 @@ class TestRefineCutoffNeighborList:
         )
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(4),
             cutoffs=cutoff_table(jnp.array([2.0]) * A),
         )
@@ -261,6 +283,7 @@ class TestRefineCutoffNeighborList:
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(5),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -294,6 +317,7 @@ class TestRefineCutoffNeighborList:
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(positions, n_systems=2),
             avg_edges=FixedCapacity(10),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -317,6 +341,7 @@ class TestRefineCutoffNeighborList:
 
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(lh_positions),
             avg_edges=FixedCapacity(10),
             cutoffs=cutoff_table(cutoffs),
         )
@@ -336,6 +361,7 @@ class TestRefineCutoffNeighborList:
             candidates = self._create_candidate_edges(jnp.array([0]), jnp.array([1]))
             refinement_nl = RefineCutoffNeighborList(
                 candidates=candidates,
+                reference=self._reference(positions),
                 avg_edges=FixedCapacity(5),
                 cutoffs=cutoff_table(jnp.array([2.0]) * A),
             )
@@ -367,6 +393,7 @@ class TestRefineCutoffNeighborList:
         candidates = self._create_candidate_edges(jnp.array([0, 1]), jnp.array([1, 2]))
         refinement_nl = RefineCutoffNeighborList(
             candidates=candidates,
+            reference=self._reference(positions),
             avg_edges=FixedCapacity(5),
             cutoffs=cutoff_table(jnp.array([10.0]) * A),
         )
@@ -388,6 +415,36 @@ class TestRefineCutoffNeighborList:
                 for edge, diff in zip(valid_ids(edges.indices), diff_vectors[valid]):
                     expected_diff = positions[edge[1]] - positions[edge[0]]
                     testing.assert_allclose(diff[0], expected_diff * A, A, rtol=1e-10)
+
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_base_list_with_several_images_per_pair(self, wrapped: bool):
+        """In a cell narrower than twice the cutoff each image is returned once."""
+        n, box = 20, 4.5
+        rng = np.random.default_rng(0)
+        built = jnp.asarray(rng.uniform(0, box, (n, 3)))
+        cell = PeriodicCell(TriclinicFrame.from_matrix(box * jnp.eye(3)[None] * A))
+
+        def search(lh, cutoff):
+            systems, cutoffs = make_systems(cell, jnp.array([cutoff]))
+            capacities = UniversalNeighborlistParameters(40, 60, 60, 1)
+            lens = identity_lens(UniversalNeighborlistParameters)
+            search = AdaptiveNeighborList.new(capacities, lens, cutoffs)
+            return search(lh, systems), systems, cutoffs
+
+        def pairs(lh, systems, edges):
+            raw = np.asarray(edges.indices.raw_indices)
+            vectors = edges.difference_vectors(lh, systems).to(A)
+            rows = np.concatenate((raw, np.round(np.asarray(vectors)[:, 0], 3)), 1)
+            return sorted(map(tuple, rows[raw[:, 0] < n].tolist()))
+
+        base, systems, _ = search(self._create_test_pointset(built), 3.0)
+        images = rng.integers(-1, 2, (n, 3)) * wrapped
+        lh = self._create_test_pointset(built + box * jnp.asarray(images))
+        expected, _, cutoffs = search(lh, 2.5)
+        refined = RefineCutoffNeighborList(
+            base, self._reference(built, box), FixedCapacity(20), cutoffs
+        )(lh, systems)
+        assert pairs(lh, systems, refined) == pairs(lh, systems, expected)
 
 
 class TestRefineMaskNeighborList:
