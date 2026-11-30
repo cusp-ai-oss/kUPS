@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -125,20 +125,9 @@ class EwaldParameters:
         Returns:
             Ewald parameters with stored integer shifts and reciprocal cutoffs.
         """
-        n_systems = len(cell.keys)
-        sys_idx = np.asarray(charges.data.system.indices_in(cell.keys))
-        charge_values = charges.data.charges
-        # Frames whose parameters differ in shape, such as relaxation cells, cannot
-        # drop the batch axis, so each system's cell is a one-row slice.
-        cell_list = [cell.data.cell[i : i + 1] for i in range(n_systems)]
         estimates = [
-            estimate_ewald_parameters(
-                charge_values[sys_idx == i],
-                system_cell,
-                real_cutoff=real_cutoff,
-                epsilon_total=epsilon_total,
-            )
-            for i, system_cell in enumerate(cell_list)
+            system.estimate
+            for system in _estimate_systems(charges, cell, epsilon_total, real_cutoff)
         ]
         return cls.from_cutoffs(
             cell,
@@ -461,6 +450,39 @@ def prepare_reciprocal_shifts(
     return padded, (int(bx), int(by), int(bz))
 
 
+class _SystemEstimate(NamedTuple):
+    """One system's charges, its cell as a batch of one, and its estimate."""
+
+    charges: units.Charge
+    cell: Cell[Periodic3D]
+    estimate: EwaldParameterEstimates
+
+
+@no_jax_tracing
+def _estimate_systems(
+    charges: Table[ParticleId, IsEwaldPointData],
+    cell: Table[SystemId, HasCell[Periodic3D]],
+    epsilon_total: SquaredChargePerLength,
+    real_cutoff: units.Length | None,
+) -> list[_SystemEstimate]:
+    """Estimate screening and cutoffs of each system from its own charges."""
+    sys_idx = np.asarray(charges.data.system.indices_in(cell.keys))
+    systems: list[_SystemEstimate] = []
+    for i in range(len(cell.keys)):
+        system_charges = charges.data.charges[sys_idx == i]
+        # Frames whose parameters differ in shape, such as relaxation cells, cannot
+        # drop the batch axis, so each system's cell is a one-row slice.
+        system_cell = cell.data.cell[i : i + 1]
+        estimate = estimate_ewald_parameters(
+            system_charges,
+            system_cell,
+            real_cutoff=real_cutoff,
+            epsilon_total=epsilon_total,
+        )
+        systems.append(_SystemEstimate(system_charges, system_cell, estimate))
+    return systems
+
+
 # a_m of the P3M force error estimate per spline order, Deserno and Holm, J. Chem.
 # Phys. 109, 7694 (1998), for ik differentiation and the optimal influence function.
 _P3M_ERROR_COEFFICIENTS = {
@@ -537,40 +559,27 @@ class PMEParameters:
         Returns:
             Parameters whose mesh meets the target in every system.
         """
-        n_systems = len(cell.keys)
-        sys_idx = np.asarray(charges.data.system.indices_in(cell.keys))
-        charge_values = charges.data.charges
-        cell_list = [cell.data.cell[i] for i in range(n_systems)]
-        estimates = [
-            estimate_ewald_parameters(
-                charge_values[sys_idx == i],
-                system_cell,
-                real_cutoff=real_cutoff,
-                epsilon_total=epsilon_total,
-            )
-            for i, system_cell in enumerate(cell_list)
-        ]
+        systems = _estimate_systems(charges, cell, epsilon_total, real_cutoff)
+        estimates = [system.estimate for system in systems]
 
         def mesh(order: int) -> tuple[int, int, int]:
             sizes = [
                 estimate_pme_mesh(
-                    charge_values[sys_idx == i],
-                    system_cell,
-                    est.alpha,
-                    est.k_max,
+                    system.charges,
+                    system.cell,
+                    system.estimate.alpha,
+                    system.estimate.k_max,
                     order,
                 )
-                for i, (system_cell, est) in enumerate(
-                    zip(cell_list, estimates, strict=True)
-                )
+                for system in systems
             ]
             mx, my, mz = np.max(sizes, axis=0).tolist()
             return mx, my, mz
 
         def cost(order: int) -> float:
             points = np.prod(mesh(order))
-            n_particles = np.sum(sys_idx < n_systems)
-            return n_particles * order**3 + n_systems * points * np.log2(points)
+            n_particles = sum(system.charges.size for system in systems)
+            return n_particles * order**3 + len(systems) * points * np.log2(points)
 
         order = min(_PME_ERROR_FACTORS, key=cost)
         return cls(
