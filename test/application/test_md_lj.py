@@ -7,6 +7,7 @@ import tempfile
 
 import ase.build
 import ase.io
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -158,3 +159,16 @@ def test_first_step_uses_initial_forces(monkeypatch: pytest.MonkeyPatch) -> None
         rtol=0,
         atol=1e-10,
     )
+
+
+def test_seed_zero_is_a_fixed_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``seed: 0`` seeds the run with 0, not with the clock."""
+
+    def stop_at_key(seed: int) -> None:
+        raise RuntimeError(f"seed {seed}")
+
+    monkeypatch.setattr(jax.random, "key", stop_at_key)
+    config = _config(_tmp_h5(), _ar_cif())
+    seeded = config.run.model_copy(update={"seed": 0})
+    with pytest.raises(RuntimeError, match="^seed 0$"):
+        run(config.model_copy(update={"run": seeded}))
