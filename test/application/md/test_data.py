@@ -658,10 +658,8 @@ def test_run_config_defaults_to_blocks_of_100_steps() -> None:
     assert config.block_size == 100
 
 
-def test_run_config_rejects_partial_block() -> None:
-    with pytest.raises(ValueError, match=r"run\.num_steps.*run\.block_size"):
-        MdRunConfig(out_file="md.h5", num_steps=5, num_warmup_steps=0, seed=0)
-    with pytest.raises(ValueError):
+def test_run_config_rejects_empty_block() -> None:
+    with pytest.raises(ValueError, match="block_size"):
         MdRunConfig(
             out_file="md.h5", num_steps=5, num_warmup_steps=0, seed=0, block_size=0
         )

@@ -4,22 +4,22 @@
 """End-to-end smoke test for the Lennard-Jones MD entry point."""
 
 import tempfile
+from typing import Any
 
 import ase.build
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import numpy.testing as npt
 import pytest
 
+from kups.application.md import simulation
 from kups.application.md.analysis import analyze_md_file
 from kups.application.md.data import MdParameters, MdRunConfig
-from kups.application.md.logging import MDLoggedData
 from kups.application.simulations import md
 from kups.application.simulations.md import Config, run
 from kups.application.simulations.potentials import LjPotentialConfig
-from kups.core.storage import HDF5StorageReader
 from kups.core.units import catalog as u
-from kups.md.integrators import Integrator
 from test.units import EV
 
 
@@ -66,11 +66,7 @@ def _tmp_h5() -> str:
 
 
 def _config(
-    out_file: str,
-    inp_file: str,
-    num_steps: int = 5,
-    block_size: int = 1,
-    integrator: Integrator = "baoab_langevin",
+    out_file: str, inp_file: str, num_steps: int = 5, block_size: int = 1
 ) -> Config:
     return Config(
         run=MdRunConfig(
@@ -89,7 +85,7 @@ def _config(
             pressure_coupling_time="1.0e10 fs",
             compressibility="4.5e-5 1/Pa",
             minimum_scale_factor=1.0,
-            integrator=integrator,
+            integrator="baoab_langevin",
             initialize_momenta=True,
         ),
         potential=LjPotentialConfig(
@@ -120,30 +116,44 @@ class TestRun:
         assert (kelvin >= 0.0).all().item()
 
 
-def _logged_steps_and_positions(block_size: int) -> tuple[np.ndarray, np.ndarray]:
-    """Run 4 NVE steps; return the logged step counter and positions of every row."""
-    config = _config(
-        _tmp_h5(),
-        _ar_cif(rattle=0.05),
-        num_steps=4,
-        block_size=block_size,
-        integrator="verlet",
-    )
+def _logged_arrays(block_size: int) -> dict[str, np.ndarray]:
+    """Run 11 thermostatted steps; return every numeric dataset of the output file."""
+    config = _config(_tmp_h5(), _ar_cif(rattle=0.05), 11, block_size)
     run(config)
-    with HDF5StorageReader[MDLoggedData](config.run.out_file) as reader:
-        step, positions = reader.focus_group(lambda s: s.step).read(
-            select=lambda d: (d.step, d.atoms.data.positions)
-        )
-    return np.asarray(step), np.asarray(positions.value)
+    arrays: dict[str, np.ndarray] = {}
+
+    def collect(name: str, item: h5py.Group | h5py.Dataset) -> None:
+        if isinstance(item, h5py.Dataset) and item.dtype.kind in "biuf":
+            arrays[name] = item[...]
+
+    with h5py.File(config.run.out_file) as file:
+        file.visititems(collect)
+    return arrays
 
 
-def test_block_logs_one_row_and_keeps_the_trajectory() -> None:
-    """Blocks of 2 steps log every second state of the per-step NVE trajectory."""
-    step, positions = _logged_steps_and_positions(block_size=1)
-    block_step, block_positions = _logged_steps_and_positions(block_size=2)
-    npt.assert_array_equal(step[:, 0], [1, 2, 3, 4])
-    npt.assert_array_equal(block_step[:, 0], [2, 4])
-    npt.assert_allclose(block_positions, positions[1::2], rtol=1e-12, atol=1e-12)
+@pytest.mark.parametrize("block_size", [7, 100])
+def test_output_does_not_depend_on_block_size(block_size: int) -> None:
+    """Whole blocks and a trailing partial block write what single steps write."""
+    expected, actual = _logged_arrays(1), _logged_arrays(block_size)
+    assert actual.keys() == expected.keys()
+    for name, array in expected.items():
+        npt.assert_array_equal(actual[name], array, err_msg=name)
+    assert max(len(array) for array in expected.values() if array.ndim) == 11
+
+
+def test_block_is_capped_by_its_size_in_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A block never collects more frames than fit in the byte bound."""
+    steps_per_call = []
+    run_sampled_cycles = simulation.run_sampled_cycles
+
+    def spy(*args: Any) -> object:
+        steps_per_call.append(args[-1])
+        return run_sampled_cycles(*args)
+
+    monkeypatch.setattr(simulation, "run_sampled_cycles", spy)
+    monkeypatch.setattr(simulation, "_MAX_BLOCK_BYTES", 1)
+    run(_config(_tmp_h5(), _ar_cif(), 2, block_size=100))
+    assert steps_per_call == [1]
 
 
 def test_replicas_get_independent_momenta(monkeypatch: pytest.MonkeyPatch) -> None:
