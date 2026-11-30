@@ -43,12 +43,12 @@ from kups.application.simulations.mcmc_rigid import (
     make_propagator,
 )
 from kups.core import units
-from kups.core.cell import PeriodicCell, TriclinicFrame
+from kups.core.cell import AnyPeriodicity, PeriodicCell, TriclinicFrame
 from kups.core.data import Table, WithCache, WithIndices
 from kups.core.data.buffered import Buffered
 from kups.core.data.index import Index
 from kups.core.lens import bind, identity_lens
-from kups.core.neighborlist import UniversalNeighborlistParameters
+from kups.core.neighborlist import Edges, UniversalNeighborlistParameters
 from kups.core.neighborlist.cell_list_cache import near_blocks
 from kups.core.parameter_scheduler import (
     AcceptanceHistory,
@@ -64,6 +64,8 @@ from kups.core.potential import (
 )
 from kups.core.typing import (
     GroupId,
+    HasCell,
+    HasPositionsAndSystemIndex,
     Label,
     MotifId,
     MotifParticleId,
@@ -475,6 +477,29 @@ class TestMakeGuestStress:
         assert jnp.isfinite(stress.to(PRESSURE)).all()
         assert units.absolute(stress).to(PRESSURE).max() > 0
         testing.assert_allclose(stress, stress.swapaxes(-1, -2), PRESSURE, atol=1e-12)
+
+    @pytest.mark.parametrize("n_hosts", [1, 2])
+    def test_charged_guests_with_free_slots_match_the_per_edge_gather(
+        self, n_hosts: int, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Free slots sit on one point; their NaN pair cotangents stay off the cell."""
+
+        def gathered_per_edge(
+            self: Edges[int],
+            particles: Table[ParticleId, HasPositionsAndSystemIndex],
+            systems: Table[SystemId, HasCell[AnyPeriodicity]],
+        ) -> units.Length:
+            lattice = systems.map_data(lambda x: x.cell.materialize())
+            cells = lattice[particles[self.indices[:, 0]].system][:, None]
+            return cells.frame.to_real(self.shifts)
+
+        state = init_state(jax.random.key(3), batched_co2_config(n_hosts, (2,)))
+        assert len(state.particles) > int(state.particles.occupation.sum())
+        stress = make_guest_stress(state)(jax.random.key(0), state).data.potential
+        monkeypatch.setattr(Edges, "absolute_shifts", gathered_per_edge)
+        expected = make_guest_stress(state)(jax.random.key(0), state).data.potential
+        assert jnp.isfinite(stress.to(PRESSURE)).all()
+        testing.assert_allclose(stress, expected, PRESSURE, rtol=1e-10)
 
     def test_tail_correction_stays_out_of_configurational_stress(
         self, state: MCMCState
