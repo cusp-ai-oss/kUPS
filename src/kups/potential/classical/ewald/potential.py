@@ -1419,19 +1419,6 @@ def make_ewald_potential[
         if atomic_probe is not None
         else None
     )
-
-    sr_potential = make_ewald_short_range_potential(
-        particles_view=atomic_view,
-        systems_view=systems_view,
-        neighborlist_view=neighborlist_view,
-        parameter_view=parameter_lens,
-        probe=atomic_probe,
-        gradient_lens=gradient_lens,
-        hessian_lens=hessian_lens,
-        hessian_idx_view=hessian_idx_view,
-        patch_idx_view=patch_idx_view,
-        cache_lens=cache_lens.focus(lambda x: x.short_range) if cache_lens else None,
-    )
     lr_systems = systems_view
     lr_parameters: View[State, EwaldParameters] = parameter_lens
     if composition is not None:
@@ -1450,10 +1437,84 @@ def make_ewald_potential[
         hessian_idx_view=hessian_idx_view,
         patch_idx_view=patch_idx_view,
     )
+    return _assemble_ewald_potential(
+        lr_potential,
+        particles_view=particles_view,
+        systems_view=systems_view,
+        neighborlist_view=neighborlist_view,
+        parameter_view=parameter_lens,
+        cache_lens=cache_lens,
+        probe=probe,
+        gradient_lens=gradient_lens,
+        hessian_lens=hessian_lens,
+        hessian_idx_view=hessian_idx_view,
+        patch_idx_view=patch_idx_view,
+        include_exclusion_mask=include_exclusion_mask,
+        composition=composition,
+    )
+
+
+def _assemble_ewald_potential[
+    State,
+    Ptch: Patch[Any],
+    Gradients,
+    Hessians,
+](
+    long_range: Potential[State, Gradients, Hessians, Ptch],
+    *,
+    particles_view: View[State, Table[ParticleId, IsEwaldPointData]],
+    systems_view: View[State, Table[SystemId, HasCell[Periodic3D]]],
+    neighborlist_view: View[State, NeighborList[Literal[2]]],
+    parameter_view: View[State, IsEwaldScreening],
+    cache_lens: Lens[State, EwaldCache[Gradients, Hessians]] | None,
+    probe: Probe[State, Ptch, IsParticleProbe[IsEwaldPointData]] | None,
+    gradient_lens: Lens[PointCloud[IsEwaldPointData, HasCell[Periodic3D]], Gradients],
+    hessian_lens: Lens[Gradients, Hessians],
+    hessian_idx_view: View[State, Hessians],
+    patch_idx_view: View[State, PotentialOut[Gradients, Hessians]] | None,
+    include_exclusion_mask: bool,
+    composition: RigidBodyComposition[State, IsChargedTemplate] | None,
+) -> EwaldPotential[State, Gradients, Hessians, Ptch]:
+    """Add the real-space, self and background terms to a reciprocal potential.
+
+    The terms of the direct sum and of the particle mesh differ only in
+    ``long_range``.
+
+    Args:
+        long_range: Reciprocal-space potential for the same screening.
+        particles_view: View of particles with charges and inclusion/exclusion groups.
+        systems_view: View of the system table and periodic cells.
+        neighborlist_view: View of the real-space pair neighbor list.
+        parameter_view: View of the screening and the real-space cutoff.
+        cache_lens: Optional lens to component-output caches.
+        probe: Optional probe returning changed particles.
+        gradient_lens: Lens selecting point-cloud variables to differentiate.
+        hessian_lens: Lens selecting gradient entries to differentiate again.
+        hessian_idx_view: View supplying Hessian row and column indices.
+        patch_idx_view: Optional view supplying indices for output-cache updates.
+        include_exclusion_mask: Whether to subtract molecular-exclusion pair energies.
+        composition: Optional rigid-body input for energy-only evaluation.
+
+    Returns:
+        Potential with four components, or five with exclusions.
+    """
+    atomic_view = pipe(particles_view, _ewald_particle_table)
+    sr_potential = make_ewald_short_range_potential(
+        particles_view=atomic_view,
+        systems_view=systems_view,
+        neighborlist_view=neighborlist_view,
+        parameter_view=parameter_view,
+        probe=_ewald_probe(probe),
+        gradient_lens=gradient_lens,
+        hessian_lens=hessian_lens,
+        hessian_idx_view=hessian_idx_view,
+        patch_idx_view=patch_idx_view,
+        cache_lens=cache_lens.focus(lambda x: x.short_range) if cache_lens else None,
+    )
     self_potential = make_ewald_self_interaction_potential(
         particles_view=atomic_view,
         systems_view=systems_view,
-        parameter_view=parameter_lens,
+        parameter_view=parameter_view,
         gradient_lens=gradient_lens,
         hessian_lens=hessian_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1467,7 +1528,7 @@ def make_ewald_potential[
     net_charge_potential = make_ewald_net_charge_potential(
         particles_view=atomic_view,
         systems_view=systems_view,
-        parameter_view=parameter_lens,
+        parameter_view=parameter_view,
         gradient_lens=gradient_lens,
         hessian_lens=hessian_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1475,7 +1536,7 @@ def make_ewald_potential[
         cache_lens=cache_lens.focus(lambda x: x.net_charge) if cache_lens else None,
         composition=composition,
     )
-    components = (sr_potential, lr_potential, self_potential, net_charge_potential)
+    components = (sr_potential, long_range, self_potential, net_charge_potential)
     if not include_exclusion_mask:
         return EwaldPotential(components)
 

@@ -45,12 +45,9 @@ from kups.potential.common.graph import (
 from .parameters import IsEwaldPointData, PMEParameters
 from .potential import (
     EwaldPotential,
+    _assemble_ewald_potential,
     _ewald_particle_table,
     _influence,
-    make_ewald_exclusion_correction_potential,
-    make_ewald_net_charge_potential,
-    make_ewald_self_interaction_potential,
-    make_ewald_short_range_potential,
 )
 
 type PMEInput = GraphPotentialInput[
@@ -282,59 +279,30 @@ def make_pme_potential[State, Ptch: Patch[Any], Gradients, Hessians](
         Potential with the components of ``make_ewald_potential``: four, or five
         with exclusions.
     """
-    atomic_view = pipe(particles_view, _ewald_particle_table)
-    sr_potential = make_ewald_short_range_potential(
-        particles_view=atomic_view,
+    lr_potential = make_pme_long_range_potential(
+        particles_view=pipe(particles_view, _ewald_particle_table),
+        systems_view=systems_view,
+        parameter_view=parameter_view,
+        gradient_lens=gradient_lens,
+        hessian_lens=hessian_lens,
+        hessian_idx_view=hessian_idx_view,
+        patch_idx_view=patch_idx_view,
+    )
+    return _assemble_ewald_potential(
+        lr_potential,
+        particles_view=particles_view,
         systems_view=systems_view,
         neighborlist_view=neighborlist_view,
         parameter_view=parameter_view,
+        cache_lens=None,
         probe=None,
         gradient_lens=gradient_lens,
         hessian_lens=hessian_lens,
         hessian_idx_view=hessian_idx_view,
         patch_idx_view=patch_idx_view,
+        include_exclusion_mask=include_exclusion_mask,
+        composition=None,
     )
-    lr_potential = make_pme_long_range_potential(
-        particles_view=atomic_view,
-        systems_view=systems_view,
-        parameter_view=parameter_view,
-        gradient_lens=gradient_lens,
-        hessian_lens=hessian_lens,
-        hessian_idx_view=hessian_idx_view,
-        patch_idx_view=patch_idx_view,
-    )
-    self_potential = make_ewald_self_interaction_potential(
-        particles_view=atomic_view,
-        systems_view=systems_view,
-        parameter_view=parameter_view,
-        gradient_lens=gradient_lens,
-        hessian_lens=hessian_lens,
-        hessian_idx_view=hessian_idx_view,
-        patch_idx_view=patch_idx_view,
-    )
-    net_charge_potential = make_ewald_net_charge_potential(
-        particles_view=atomic_view,
-        systems_view=systems_view,
-        parameter_view=parameter_view,
-        gradient_lens=gradient_lens,
-        hessian_lens=hessian_lens,
-        hessian_idx_view=hessian_idx_view,
-        patch_idx_view=patch_idx_view,
-    )
-    components = (sr_potential, lr_potential, self_potential, net_charge_potential)
-    if not include_exclusion_mask:
-        return EwaldPotential(components)
-
-    exclusion_correction = make_ewald_exclusion_correction_potential(
-        particles_view=particles_view,
-        systems_view=systems_view,
-        probe=None,
-        gradient_lens=gradient_lens,
-        hessian_lens=hessian_lens,
-        hessian_idx_view=hessian_idx_view,
-        patch_idx_view=patch_idx_view,
-    )
-    return EwaldPotential((*components, exclusion_correction))
 
 
 if TYPE_CHECKING:
