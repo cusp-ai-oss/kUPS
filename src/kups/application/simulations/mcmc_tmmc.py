@@ -23,6 +23,7 @@ a single simulation temperature.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
 from typing import Any
@@ -118,13 +119,32 @@ class TMMCRunConfig(BaseModel):
     num_cycles: int
     num_warmup_cycles: int
     num_displacements_per_cycle: int = 20
-    """Displacement moves per cycle per system (thermalises at fixed $N$)."""
+    """Minimum displacement moves per cycle per system (thermalises at fixed $N$)."""
+    displacements_per_molecule: float = 10.0
+    r"""Displacement moves per cycle per molecule of the largest macrostate.
+
+    Each displacement move picks one molecule per system, and all macrostates
+    share one move loop. A fixed count therefore gives macrostate $N$ only
+    $1/N$ of the moves per molecule, which under-samples the dense
+    macrostates of a condensing adsorbate such as water. The loop runs
+    ``max(num_displacements_per_cycle, ceil(displacements_per_molecule * n_max))``
+    moves per cycle, so every macrostate gets at least
+    ``displacements_per_molecule`` moves per molecule. The cost per cycle is
+    the same for every macrostate, because the systems move in parallel.
+    Set it to 0 to use the fixed ``num_displacements_per_cycle`` only.
+    """
     num_widom_per_cycle: int = 5
     """Ghost insertion + deletion trials per cycle per macrostate."""
     translation_prob: float = 1 / 3
     rotation_prob: float = 1 / 3
     reinsertion_prob: float = 1 / 3
     seed: int | None = None
+
+    @property
+    def displacements_per_cycle(self) -> int:
+        """Displacement moves per cycle, scaled with the largest macrostate."""
+        scaled = math.ceil(self.displacements_per_molecule * self.n_max)
+        return max(self.num_displacements_per_cycle, scaled)
 
 
 class Config(BaseModel):
@@ -346,7 +366,7 @@ def make_propagator(
         reinsertion_weight=config.reinsertion_prob,
     )
     nvt_loop: Propagator[TMMCState] = LoopPropagator(
-        nvt_propagator, config.num_displacements_per_cycle
+        nvt_propagator, config.displacements_per_cycle
     )
 
     # Ghost probes reuse kUPS's existing GCMC proposal machinery: the

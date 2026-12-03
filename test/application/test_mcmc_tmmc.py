@@ -161,6 +161,38 @@ class TestInitState:
             init_state(jax.random.key(0), config)
 
 
+class TestDisplacementsPerCycle:
+    def _run(self, **kwargs) -> TMMCRunConfig:
+        return TMMCRunConfig(
+            out_file="unused.h5",
+            n_max=48,
+            num_cycles=1,
+            num_warmup_cycles=0,
+            **kwargs,
+        )
+
+    def test_default_scales_ten_moves_per_molecule(self):
+        assert self._run(num_displacements_per_cycle=20).displacements_per_cycle == 480
+
+    def test_zero_keeps_fixed_count(self):
+        run = self._run(num_displacements_per_cycle=20, displacements_per_molecule=0)
+        assert run.displacements_per_cycle == 20
+
+    def test_scales_with_largest_macrostate(self):
+        run = self._run(num_displacements_per_cycle=20, displacements_per_molecule=10)
+        assert run.displacements_per_cycle == 480
+
+    def test_fixed_count_is_a_floor(self):
+        run = self._run(num_displacements_per_cycle=100, displacements_per_molecule=0.5)
+        assert run.displacements_per_cycle == 100
+
+    def test_rounds_up(self):
+        run = self._run(num_displacements_per_cycle=1, displacements_per_molecule=0.01)
+        assert run.displacements_per_cycle == 1
+        run = self._run(num_displacements_per_cycle=1, displacements_per_molecule=1.01)
+        assert run.displacements_per_cycle == 49
+
+
 class TestMakePropagator:
     def test_returns_init_and_production_pair(self):
         config = _config(_host(_write_cubic_ar_cif()))

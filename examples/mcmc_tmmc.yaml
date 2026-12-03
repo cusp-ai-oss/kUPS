@@ -23,6 +23,7 @@ run:
   num_cycles: 500
   num_warmup_cycles: 100
   num_displacements_per_cycle: 20
+  displacements_per_molecule: 10.0
   num_widom_per_cycle: 5
   translation_prob: 0.333
   rotation_prob: 0.333

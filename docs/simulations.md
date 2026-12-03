@@ -219,6 +219,8 @@ kups_mcmc_tmmc mcmc_tmmc.yaml
 
 Per-cycle accumulator snapshots are written to the HDF5 output file. Post-processing with [`TMMCSummary`][kups.mcmc.flat_histogram.TMMCSummary] reconstructs $\ln Q_c(N, V, \beta)$ from the C-matrix, Taylor-extrapolates it in $\beta$ using the collected energy cumulants, and evaluates isotherms and isosteric heats at arbitrary $(T, P)$. The isosteric heat is a forward-mode [`jax.jacfwd`][jax.jacfwd] through the loading function — including the Peng-Robinson equation of state — with no finite-difference hyperparameter.
 
+All macrostates share one displacement loop, and each move displaces one molecule per system. With a fixed `num_displacements_per_cycle`, macrostate $N$ therefore gets $1/N$ of the moves per molecule, which under-samples the dense macrostates of a condensing adsorbate such as water. The loop therefore runs `max(num_displacements_per_cycle, ceil(displacements_per_molecule * n_max))` moves per cycle, so every macrostate gets at least `displacements_per_molecule` moves per molecule (default 10). Set it to 0 to use the fixed count only.
+
 # Machine-learning Force Fields
 
 CuspAI publishes JAX exports of MACE and Orb on the Hugging Face Hub — one repository per model so each retains its upstream license:
