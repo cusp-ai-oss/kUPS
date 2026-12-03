@@ -317,7 +317,12 @@ class IsTMMCState(IsMCMCState, Protocol):
 
 @dataclass
 class TMMCFixedData:
-    """One-shot TMMC-run metadata: thermodynamic state and macrostate labels."""
+    """One-shot TMMC-run metadata: thermodynamic state and macrostate labels.
+
+    Attributes:
+        systems: Per-system thermodynamic state (temperature, fugacity, cell).
+        macrostate_n: Particle count $N$ of each system, shape ``(n_max + 1,)``.
+    """
 
     systems: Table[SystemId, MCMCSystems]
     macrostate_n: Array
@@ -325,7 +330,12 @@ class TMMCFixedData:
 
 @dataclass
 class TMMCStepData:
-    """Per-cycle cumulative TMMC accumulators (C-matrix + energy moments)."""
+    """Per-cycle cumulative TMMC accumulators (C-matrix + energy moments).
+
+    Attributes:
+        transition_statistics: Per-system TMMC collection-matrix sums.
+        energy_moments: Per-system running moments of the potential energy.
+    """
 
     transition_statistics: Table[SystemId, TransitionStatistics]
     energy_moments: Table[SystemId, EnergyMoments]
@@ -333,8 +343,12 @@ class TMMCStepData:
 
 @dataclass
 class TMMCLoggedData[S]:
-    """HDF5 writer layout for ``kups_mcmc_tmmc``: thermo state and macrostate
-    labels once, cumulative accumulator snapshot per cycle."""
+    """HDF5 writer layout for ``kups_mcmc_tmmc``.
+
+    Attributes:
+        fixed: Thermodynamic state and macrostate labels, written once.
+        per_step: Cumulative accumulator snapshot, written every cycle.
+    """
 
     fixed: WriterGroupConfig[S, TMMCFixedData]
     per_step: WriterGroupConfig[S, TMMCStepData]

@@ -26,6 +26,7 @@ from kups.application.simulations.mcmc_tmmc import (
     run,
     summarize,
 )
+from kups.core.units import catalog as u
 
 L = 10.0  # box side (Å)
 N_MAX = 3
@@ -68,10 +69,10 @@ def _ar_adsorbate() -> AdsorbateConfig:
     # A single-site neutral Ar pseudo-adsorbate: same LJ params as host atoms,
     # no charges (Ewald path is skipped via state.is_charged == False).
     return AdsorbateConfig(
-        critical_temperature=150.7,
-        critical_pressure=4.86e6,
+        critical_temperature="150.7 K",
+        critical_pressure="4.86e6 Pa",
         acentric_factor=-0.002,
-        positions=((0.0, 0.0, 0.0),),
+        positions={"angstrom": [[0.0, 0.0, 0.0]]},
         symbols=("Ar",),
     )
 
@@ -79,8 +80,8 @@ def _ar_adsorbate() -> AdsorbateConfig:
 def _host(cif_file: str) -> HostConfig:
     return HostConfig(
         cif_file=cif_file,
-        pressure=1e5,
-        temperature=300.0,
+        pressure="1e5 Pa",
+        temperature="300 K",
         init_adsorbates=(0,),
         adsorbate_composition=(1.0,),
         adsorbate_interaction=((0.0,),),
@@ -90,8 +91,8 @@ def _host(cif_file: str) -> HostConfig:
 def _lj() -> LJConfig:
     # σ, ε in (Å, eV); vanilla UFF Ar from trappe.yaml.
     return LJConfig(
-        parameters={"Ar": (3.446, 0.008023)},
-        cutoff=4.5,
+        parameters={"Ar": ("3.446 angstrom", "0.008023 eV")},
+        cutoff="4.5 angstrom",
         tail_correction=False,
         mixing_rule="lorentz_berthelot",
     )
@@ -121,7 +122,7 @@ def _config(host: HostConfig, run_config: TMMCRunConfig | None = None) -> Config
             seed=0,
         ),
         lj=_lj(),
-        ewald=EwaldConfig(real_cutoff=4.5, precision=1.0e-4),
+        ewald=EwaldConfig(real_cutoff="4.5 angstrom", precision=1.0e-4),
     )
 
 
@@ -256,8 +257,8 @@ class TestRun:
     def test_isotherm_is_finite_and_nonnegative(self, run_result):
         state, config = run_result
         summary = summarize(config, state)
-        pressures = jnp.array([1e4, 1e5, 1e6])
-        loading = summary.isotherm(pressures, jnp.asarray(300.0)).data[0]
+        pressures = jnp.array([1e4, 1e5, 1e6]) * u.Pa
+        loading = summary.isotherm(pressures, jnp.asarray(300.0) * u.K).data[0]
         assert loading.shape == (3,)
         assert bool(jnp.all(jnp.isfinite(loading)))
         assert bool(jnp.all(loading >= 0.0))

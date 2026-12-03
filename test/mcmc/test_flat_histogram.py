@@ -13,11 +13,15 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from kups.core.constants import BOLTZMANN_CONSTANT, KELVIN, PASCAL
+from kups.core import units
 from kups.core.data import Table
 from kups.core.typing import SystemId
+from kups.core.units import catalog as u
+from kups.core.units import magnitudes
 from kups.mcmc.flat_histogram import (
     AdsorbateEOS,
+    InverseEnergy,
+    LogFugacity,
     TMMCSummary,
     _isosteric_heat,
     _isotherm,
@@ -32,10 +36,34 @@ from kups.mcmc.widom import EnergyCumulants, TransitionStatistics
 
 # CO2-like EOS parameters for integration tests.
 _CO2 = AdsorbateEOS.single_species(
-    critical_pressure=7.38e6,  # Pa
-    critical_temperature=304.2,  # K
+    critical_pressure=7.38e6 * u.Pa,
+    critical_temperature=304.2 * u.K,
     acentric_factor=0.228,
 )
+
+# A pressure unit whose product with 1/eV is 1/Å³, so ln(beta f) is the sum of
+# the magnitudes the tests write: ln f + ln beta.
+_P = u.eV / u.angstrom**3
+
+
+def _beta(value) -> InverseEnergy:
+    """Inverse energy in 1/eV."""
+    return jnp.asarray(value) / u.eV
+
+
+def _log_f(value) -> LogFugacity:
+    """Log fugacity against ``_P``."""
+    return units.Log(jnp.asarray(value), _P)
+
+
+def _beta_at(temperature_k) -> InverseEnergy:
+    """1 / (k_B T) at a temperature in K."""
+    return 1.0 / (units.constants.k_B * (jnp.asarray(temperature_k) * u.K))
+
+
+def _log_beta_f(beta: InverseEnergy, log_f: LogFugacity) -> float:
+    """ln(beta f) in the magnitudes of the active base, from the linear values."""
+    return float(jnp.log(magnitudes(beta * log_f.exp())))
 
 
 def _rows(tree):
@@ -46,7 +74,7 @@ def _rows(tree):
 def _summary(
     log_partition_sim: jnp.ndarray,
     cumulants: EnergyCumulants,
-    beta_sim: jnp.ndarray,
+    beta_sim: InverseEnergy,
     order: int = 1,
 ) -> TMMCSummary:
     """Wrap one system's raw ladder into a keyed :class:`TMMCSummary`."""
@@ -66,7 +94,7 @@ class TestReconstructLogPartition:
     def test_roundtrip_from_known_log_qc(self):
         """Given ln Q_c, construct P_ins/P_del from detailed balance and recover it."""
         ln_qc_true = jnp.array([0.0, -1.0, -2.5, -4.0, -5.0])
-        beta = jnp.asarray(1.5)
+        beta = 1.5
         beta_f = 0.01
         log_f = jnp.log(beta_f)
 
@@ -76,23 +104,23 @@ class TestReconstructLogPartition:
         p_ins_core = beta * beta_f * jnp.exp(delta_true) * p_del[1:]
         p_ins_full = jnp.concatenate([p_ins_core, jnp.zeros(1)])
 
-        reconstructed = reconstruct_log_partition(p_ins_full, p_del, beta, log_f)
+        reconstructed = reconstruct_log_partition(
+            p_ins_full, p_del, _beta(beta), _log_f(log_f)
+        )
         npt.assert_allclose(reconstructed, ln_qc_true, rtol=1e-10, atol=1e-12)
 
     def test_anchors_to_zero_at_N0(self):
         p_ins = jnp.array([0.1, 0.2, 0.0])
         p_del = jnp.array([0.5, 0.3, 0.4])
-        result = reconstruct_log_partition(
-            p_ins, p_del, jnp.asarray(1.0), jnp.asarray(0.0)
-        )
+        result = reconstruct_log_partition(p_ins, p_del, _beta(1.0), _log_f(0.0))
         assert float(result[0]) == 0.0
 
     def test_prefix_sum_runs_along_the_trailing_axis(self):
         """A stack of ladders reconstructs row-by-row, per-system β and ln f."""
         p_ins = jnp.array([[0.1, 0.2, 0.0], [0.3, 0.05, 0.0]])
         p_del = jnp.array([[0.5, 0.3, 0.4], [0.5, 0.2, 0.7]])
-        beta = jnp.array([1.0, 2.0])
-        log_f = jnp.array([0.0, -1.0])
+        beta = _beta(jnp.array([1.0, 2.0]))
+        log_f = _log_f(jnp.array([0.0, -1.0]))
 
         batched = reconstruct_log_partition(p_ins, p_del, beta, log_f)
         assert batched.shape == (2, 3)
@@ -119,7 +147,7 @@ class TestExtrapolate:
         dlnq_dbeta = c1 + 2 * c2 * beta_0 + 3 * c3 * beta_0**2
         # kappa_2 = d²lnQ/dβ², kappa_3 = -d³lnQ/dβ³ (standard cumulants).
         cumulants = EnergyCumulants(
-            mean=jnp.asarray(-dlnq_dbeta),
+            mean=jnp.asarray(-dlnq_dbeta) * u.eV,
             cumulants=jnp.stack(
                 [
                     jnp.asarray(2 * c2 + 6 * c3 * beta_0),
@@ -133,8 +161,8 @@ class TestExtrapolate:
             result = extrapolate_log_partition(
                 log_qc_sim,
                 cumulants,
-                jnp.asarray(beta_0),
-                jnp.asarray(beta_target),
+                _beta(beta_0),
+                _beta(beta_target),
                 order=3,
             )
             npt.assert_allclose(
@@ -159,7 +187,7 @@ class TestExtrapolate:
 
         # kappa_k = (-1)^k d^k lnQ/dbeta^k (standard cumulants).
         cumulants = EnergyCumulants(
-            mean=jnp.asarray(-derivative(1)),
+            mean=jnp.asarray(-derivative(1)) * u.eV,
             cumulants=jnp.stack(
                 [jnp.asarray((-1.0) ** k * derivative(k)) for k in range(2, 6)]
             ),
@@ -169,8 +197,8 @@ class TestExtrapolate:
             result = extrapolate_log_partition(
                 log_qc_sim,
                 cumulants,
-                jnp.asarray(beta_0),
-                jnp.asarray(beta_target),
+                _beta(beta_0),
+                _beta(beta_target),
                 order=5,
             )
             npt.assert_allclose(
@@ -179,7 +207,7 @@ class TestExtrapolate:
 
     def test_zero_displacement_returns_simulation_value(self):
         cumulants = EnergyCumulants(
-            mean=jnp.array([1.0, 2.0, 3.0]),
+            mean=jnp.array([1.0, 2.0, 3.0]) * u.eV,
             cumulants=jnp.array(
                 [
                     [0.1, 0.01, 0.001],
@@ -190,14 +218,14 @@ class TestExtrapolate:
         )
         log_qc = jnp.array([0.0, -1.0, -2.0])
         result = extrapolate_log_partition(
-            log_qc, cumulants, jnp.asarray(1.0), jnp.asarray(1.0), order=4
+            log_qc, cumulants, _beta(1.0), _beta(1.0), order=4
         )
         npt.assert_allclose(result, log_qc, rtol=1e-12)
 
     def test_batched_ladders_extrapolate_row_by_row(self):
         """The moment-order axis stays trailing; macrostates sit before it."""
         cumulants = EnergyCumulants(
-            mean=jnp.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]]),
+            mean=jnp.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]]) * u.eV,
             cumulants=jnp.stack(
                 [
                     jnp.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]),
@@ -207,10 +235,10 @@ class TestExtrapolate:
             ),
         )
         log_qc = jnp.array([[0.0, -1.0, -2.0], [0.0, -0.5, -3.0]])
-        beta_sim = jnp.array([1.0, 1.5])
+        beta_sim = _beta(jnp.array([1.0, 1.5]))
 
         batched = extrapolate_log_partition(
-            log_qc, cumulants, beta_sim, jnp.asarray(1.2), order=3
+            log_qc, cumulants, beta_sim, _beta(1.2), order=3
         )
         assert batched.shape == (2, 3)
         for row in range(2):
@@ -218,20 +246,22 @@ class TestExtrapolate:
                 log_qc[row],
                 jax.tree.map(lambda x: x[row], cumulants),  # noqa: B023
                 beta_sim[row],
-                jnp.asarray(1.2),
+                _beta(1.2),
                 order=3,
             )
             npt.assert_array_equal(batched[row], single)
 
     @pytest.mark.parametrize("order", [0, 5, -1])
     def test_invalid_order_raises(self, order: int):
-        cumulants = EnergyCumulants(mean=jnp.array([0.0]), cumulants=jnp.zeros((1, 3)))
+        cumulants = EnergyCumulants(
+            mean=jnp.array([0.0]) * u.eV, cumulants=jnp.zeros((1, 3))
+        )
         with pytest.raises(ValueError):
             extrapolate_log_partition(
                 jnp.array([0.0]),
                 cumulants,
-                jnp.asarray(1.0),
-                jnp.asarray(1.0),
+                _beta(1.0),
+                _beta(1.0),
                 order=order,
             )
 
@@ -242,7 +272,7 @@ class TestExtrapolate:
 class TestMacrostateDistribution:
     def test_normalises_to_unity(self):
         log_qc = jnp.array([0.0, -1.0, -0.5, -2.0])
-        dist = macrostate_distribution(log_qc, jnp.asarray(1.0), jnp.asarray(-1.0))
+        dist = macrostate_distribution(log_qc, _beta(1.0), _log_f(-1.0))
         npt.assert_allclose(float(jnp.sum(dist)), 1.0, rtol=1e-12)
         assert jnp.all(dist >= 0)
 
@@ -251,7 +281,7 @@ class TestMacrostateDistribution:
         ln_qc = jnp.array([0.0, 0.7])
         beta = 2.0
         log_f = -1.5
-        dist = macrostate_distribution(ln_qc, jnp.asarray(beta), jnp.asarray(log_f))
+        dist = macrostate_distribution(ln_qc, _beta(beta), _log_f(log_f))
         # log-weights: N=0 → 0, N=1 → (log_f + log β)·1 + 0.7
         log_w = np.array([0.0, log_f + np.log(beta) + 0.7])
         expected = np.exp(log_w) / np.exp(log_w).sum()
@@ -261,7 +291,7 @@ class TestMacrostateDistribution:
         """Softmax runs over the trailing macrostate axis, not the batch."""
         log_qc = jnp.array([[0.0, -1.0, -0.5], [0.0, 2.0, 1.0]])
         dist = macrostate_distribution(
-            log_qc, jnp.array([1.0, 3.0]), jnp.array([-1.0, 0.5])
+            log_qc, _beta(jnp.array([1.0, 3.0])), _log_f(jnp.array([-1.0, 0.5]))
         )
         assert dist.shape == (2, 3)
         npt.assert_allclose(jnp.sum(dist, axis=-1), jnp.ones(2), rtol=1e-12)
@@ -284,12 +314,12 @@ class TestMacrostateDistribution:
 class TestIsotherm:
     def test_shape_matches_pressure_grid(self):
         log_qc = jnp.array([0.0, -1.0, -2.0, -2.5])
-        pressures = jnp.array([1e4, 1e5, 1e6])
+        pressures = jnp.array([1e4, 1e5, 1e6]) * u.Pa
         loadings = _isotherm(
             log_qc,
-            jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0)),
+            _beta_at(300.0),
             pressures,
-            jnp.asarray(300.0),
+            jnp.asarray(300.0) * u.K,
             _CO2,
         )
         assert loadings.shape == (3,)
@@ -299,12 +329,12 @@ class TestIsotherm:
     def test_monotonic_in_pressure_for_attractive_site(self):
         """⟨N⟩ must be non-decreasing in P for a fixed-site attractive model."""
         log_qc = jnp.linspace(0.0, -10.0, 6)  # increasingly favourable binding
-        pressures = jnp.logspace(3, 7, 10)
+        pressures = jnp.logspace(3, 7, 10) * u.Pa
         loadings = _isotherm(
             log_qc,
-            jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0)),
+            _beta_at(300.0),
             pressures,
-            jnp.asarray(300.0),
+            jnp.asarray(300.0) * u.K,
             _CO2,
         )
         diffs = jnp.diff(loadings)
@@ -312,12 +342,12 @@ class TestIsotherm:
 
     def test_pressure_axis_is_appended_to_per_system_axes(self):
         log_qc = jnp.array([[0.0, -1.0, -2.0, -2.5], [0.0, -3.0, -4.0, -4.5]])
-        pressures = jnp.array([1e4, 1e5, 1e6])
+        pressures = jnp.array([1e4, 1e5, 1e6]) * u.Pa
         loadings = _isotherm(
             log_qc,
-            jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0)),
+            _beta_at(300.0),
             pressures,
-            jnp.asarray(300.0),
+            jnp.asarray(300.0) * u.K,
             _CO2,
         )
         assert loadings.shape == (2, 3)
@@ -325,8 +355,8 @@ class TestIsotherm:
     def test_rejects_multicomponent_eos_table(self):
         two_species = Table.arange(
             AdsorbateEOS(
-                critical_pressure=jnp.array([7.38e6, 4.86e6]),
-                critical_temperature=jnp.array([304.2, 150.7]),
+                critical_pressure=jnp.array([7.38e6, 4.86e6]) * u.Pa,
+                critical_temperature=jnp.array([304.2, 150.7]) * u.K,
                 acentric_factor=jnp.array([0.228, -0.002]),
             ),
             label=SystemId,
@@ -334,9 +364,9 @@ class TestIsotherm:
         with pytest.raises(AssertionError, match="single adsorbate species"):
             _isotherm(
                 jnp.array([0.0, -1.0]),
-                jnp.asarray(1.0),
-                jnp.array([1e5]),
-                jnp.asarray(300.0),
+                _beta(1.0),
+                jnp.array([1e5]) * u.Pa,
+                jnp.asarray(300.0) * u.K,
                 two_species,
             )
 
@@ -348,26 +378,26 @@ class TestIsostericHeat:
     def test_finite_and_has_correct_shape(self):
         log_qc_sim = jnp.array([0.0, -3.0, -5.0, -6.0])
         cumulants = EnergyCumulants(
-            mean=jnp.array([0.0, -0.2, -0.35, -0.5]),
+            mean=jnp.array([0.0, -0.2, -0.35, -0.5]) * u.eV,
             cumulants=jnp.stack(
                 [jnp.array([0.0, 0.01, 0.02, 0.03]), jnp.zeros(4), jnp.zeros(4)],
                 axis=-1,
             ),
         )
-        beta_sim = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
-        pressures = jnp.array([1e4, 1e5, 1e6])
+        beta_sim = _beta_at(300.0)
+        pressures = jnp.array([1e4, 1e5, 1e6]) * u.Pa
 
         q = _isosteric_heat(
             log_qc_sim,
             cumulants,
             beta_sim,
             pressures,
-            jnp.asarray(300.0),
+            jnp.asarray(300.0) * u.K,
             _CO2,
             order=2,
         )
         assert q.shape == (3,)
-        assert jnp.all(jnp.isfinite(q))
+        assert jnp.all(jnp.isfinite(magnitudes(q)))
 
     def test_matches_central_difference(self):
         """Autodiff q_st agrees with central differences through Peng-Robinson."""
@@ -375,13 +405,13 @@ class TestIsostericHeat:
 
         log_qc_sim = jnp.array([0.0, -3.0, -5.0, -6.0])
         cumulants = EnergyCumulants(
-            mean=jnp.array([0.0, -0.2, -0.35, -0.5]),
+            mean=jnp.array([0.0, -0.2, -0.35, -0.5]) * u.eV,
             cumulants=jnp.stack(
                 [jnp.array([0.0, 0.01, 0.02, 0.03]), jnp.zeros(4), jnp.zeros(4)],
                 axis=-1,
             ),
         )
-        beta_sim = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
+        beta_sim = _beta_at(300.0)
         T = 300.0
         P_test = 1e5
         log_P = float(jnp.log(P_test))
@@ -389,8 +419,8 @@ class TestIsostericHeat:
         def loading(t: float, lp: float) -> float:
             return float(
                 _loading_from_temperature_log_pressure(
-                    jnp.asarray(t),
-                    jnp.asarray(lp),
+                    jnp.asarray(t) * u.K,
+                    units.Log(jnp.asarray(lp), u.Pa),
                     log_qc_sim,
                     cumulants,
                     beta_sim,
@@ -403,18 +433,18 @@ class TestIsostericHeat:
         h_lp = 1e-3
         dT_fd = (loading(T + h_T, log_P) - loading(T - h_T, log_P)) / (2.0 * h_T)
         dlogP_fd = (loading(T, log_P + h_lp) - loading(T, log_P - h_lp)) / (2.0 * h_lp)
-        q_fd = BOLTZMANN_CONSTANT * T**2 * dT_fd / dlogP_fd
+        q_fd = units.constants.k_B * (T * u.K) ** 2 * (dT_fd / u.K) / dlogP_fd
 
         q_ad = _isosteric_heat(
             log_qc_sim,
             cumulants,
             beta_sim,
-            jnp.array([P_test]),
-            jnp.asarray(T),
+            jnp.array([P_test]) * u.Pa,
+            jnp.asarray(T) * u.K,
             _CO2,
             order=2,
         )
-        npt.assert_allclose(float(q_ad[0]), q_fd, rtol=1e-3)
+        npt.assert_allclose(q_ad[0].to(u.eV), q_fd.to(u.eV), rtol=1e-3)
 
 
 # -- working_capacity ---------------------------------------------------
@@ -424,15 +454,17 @@ class TestWorkingCapacity:
     def test_swing_loading_difference(self):
         """n_wc = ⟨N⟩_ads - ⟨N⟩_des; both terms come from the same ladder."""
         log_qc_sim = jnp.linspace(0.0, -4.0, 5)
-        cumulants = EnergyCumulants(mean=jnp.zeros(5), cumulants=jnp.zeros((5, 3)))
-        beta_sim = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
+        cumulants = EnergyCumulants(
+            mean=jnp.zeros(5) * u.eV, cumulants=jnp.zeros((5, 3))
+        )
+        beta_sim = _beta_at(300.0)
         n_wc = _working_capacity(
             log_qc_sim,
             cumulants,
             beta_sim,
-            jnp.asarray(1e6),  # adsorption at high P
-            jnp.asarray(1e3),  # desorption at low P
-            jnp.asarray(300.0),
+            jnp.asarray(1e6) * u.Pa,  # adsorption at high P
+            jnp.asarray(1e3) * u.Pa,  # desorption at low P
+            jnp.asarray(300.0) * u.K,
             _CO2,
             order=1,
         )
@@ -455,18 +487,19 @@ class TestAnalyticalLangmuirRoundTrip:
         M = 10
         eps_ev = 0.05
         T = 298.15
-        beta = 1.0 / (BOLTZMANN_CONSTANT * T)
+        beta_q = _beta_at(T)
+        beta = float(beta_q.to(1 / u.eV))
         P_sim = 1.0e5
 
         eos = _CO2.data
         pr_sim = peng_robinson_log_fugacity(
-            jnp.asarray(P_sim * PASCAL),
-            jnp.asarray(T * KELVIN),
-            eos.critical_pressure * PASCAL,
-            eos.critical_temperature * KELVIN,
+            jnp.asarray(P_sim) * u.Pa,
+            jnp.asarray(T) * u.K,
+            eos.critical_pressure,
+            eos.critical_temperature,
             eos.acentric_factor,
         )
-        log_f_sim = jnp.asarray(float(pr_sim.log_fugacity[0]))
+        log_f_sim = pr_sim.log_fugacity[0]
 
         n_values = jnp.arange(M + 1)
         log_choose = jnp.array(
@@ -477,7 +510,7 @@ class TestAnalyticalLangmuirRoundTrip:
         # Invert Witman eq 8 to construct consistent P_ins/P_del arrays.
         delta = jnp.diff(log_qc_true)
         p_del = jnp.full(M + 1, 0.5)
-        p_ins_core = p_del[1:] * jnp.exp(delta + log_f_sim + jnp.log(beta))
+        p_ins_core = p_del[1:] * jnp.exp(delta + _log_beta_f(beta_q, log_f_sim))
         p_ins = jnp.concatenate([p_ins_core, jnp.zeros(1)])
 
         n_trials = jnp.full(M + 1, 10_000, dtype=int)
@@ -486,7 +519,7 @@ class TestAnalyticalLangmuirRoundTrip:
 
         # Cumulants aren't exercised here (β_target == β_sim); pass zeros.
         cumulants = EnergyCumulants(
-            mean=jnp.zeros(M + 1), cumulants=jnp.zeros((M + 1, 3))
+            mean=jnp.zeros(M + 1) * u.eV, cumulants=jnp.zeros((M + 1, 3))
         )
         summary = TMMCSummary.from_transition_statistics(
             Table.arange(
@@ -494,7 +527,7 @@ class TestAnalyticalLangmuirRoundTrip:
                 label=SystemId,
             ),
             cumulants=Table.arange(_rows(cumulants), label=SystemId),
-            beta_sim=Table.arange(_rows(jnp.asarray(beta)), label=SystemId),
+            beta_sim=Table.arange(_rows(beta_q), label=SystemId),
             log_fugacity_sim=Table.arange(_rows(log_f_sim), label=SystemId),
             adsorbates=_CO2,
             order=1,
@@ -507,18 +540,17 @@ class TestAnalyticalLangmuirRoundTrip:
 
         # Isotherm at several pressures must match the closed-form Langmuir.
         pressures = jnp.logspace(2, 7, 6)
-        tmmc_loading = summary.isotherm(pressures, jnp.asarray(T))
+        tmmc_loading = summary.isotherm(pressures * u.Pa, jnp.asarray(T) * u.K)
 
         def analytical(P_pa: float) -> float:
             pr = peng_robinson_log_fugacity(
-                jnp.asarray(P_pa * PASCAL),
-                jnp.asarray(T * KELVIN),
-                eos.critical_pressure * PASCAL,
-                eos.critical_temperature * KELVIN,
+                jnp.asarray(P_pa) * u.Pa,
+                jnp.asarray(T) * u.K,
+                eos.critical_pressure,
+                eos.critical_temperature,
                 eos.acentric_factor,
             )
-            log_f = float(pr.log_fugacity[0])
-            x = np.exp(log_f + np.log(float(beta)) + float(beta) * eps_ev)
+            x = np.exp(_log_beta_f(beta_q, pr.log_fugacity[0]) + beta * eps_ev)
             return M * x / (1.0 + x)
 
         expected = np.array([analytical(float(p)) for p in pressures])
@@ -531,13 +563,13 @@ class TestAnalyticalLangmuirRoundTrip:
 class TestTMMCSummary:
     def test_from_transition_statistics_roundtrip(self):
         ln_qc_true = jnp.array([0.0, -1.5, -3.0, -4.0])
-        beta = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
-        log_f = jnp.asarray(-1.0)
+        beta = _beta_at(300.0)
+        log_f = _log_f(-1.0)
 
         # Build consistent P_ins/P_del from true ln Q_c, then back out counts.
         delta = jnp.diff(ln_qc_true)
         p_del = jnp.array([0.5, 1.0, 1.0, 1.0])
-        beta_f = float(jnp.exp(log_f) * beta)
+        beta_f = float(jnp.exp(_log_beta_f(beta, log_f)))
         p_ins_core = beta_f * jnp.exp(delta) * p_del[1:]
         p_ins = jnp.concatenate([p_ins_core, jnp.zeros(1)])
 
@@ -546,7 +578,9 @@ class TestTMMCSummary:
         acc_ins = p_ins * (2 * n_trials.astype(float))
         acc_del = p_del * (2 * n_trials.astype(float))
 
-        cumulants = EnergyCumulants(mean=jnp.zeros(4), cumulants=jnp.zeros((4, 3)))
+        cumulants = EnergyCumulants(
+            mean=jnp.zeros(4) * u.eV, cumulants=jnp.zeros((4, 3))
+        )
         summary = TMMCSummary.from_transition_statistics(
             Table.arange(
                 _rows(TransitionStatistics(acc_ins, acc_del, n_trials, n_trials)),
@@ -566,16 +600,18 @@ class TestTMMCSummary:
     def test_methods_return_keyed_tables(self):
         """Every observable keeps the system keys and appends its own axis."""
         ln_qc_sim = jnp.array([0.0, -2.0, -3.5, -4.5])
-        cumulants = EnergyCumulants(mean=jnp.zeros(4), cumulants=jnp.zeros((4, 3)))
-        beta_sim = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
+        cumulants = EnergyCumulants(
+            mean=jnp.zeros(4) * u.eV, cumulants=jnp.zeros((4, 3))
+        )
+        beta_sim = _beta_at(300.0)
         summary = _summary(ln_qc_sim, cumulants, beta_sim, order=1)
-        pressures = jnp.array([1e4, 1e5])
-        temperature = jnp.asarray(300.0)
+        pressures = jnp.array([1e4, 1e5]) * u.Pa
+        temperature = jnp.asarray(300.0) * u.K
 
         loading = summary.isotherm(pressures, temperature)
         heat = summary.isosteric_heat(pressures, temperature)
         capacity = summary.working_capacity(
-            jnp.asarray(1e6), jnp.asarray(1e3), temperature
+            jnp.asarray(1e6) * u.Pa, jnp.asarray(1e3) * u.Pa, temperature
         )
         log_partition = summary.extrapolate(beta_sim)
 
@@ -590,16 +626,18 @@ class TestTMMCSummary:
     def test_methods_dispatch_to_module_level_helpers(self):
         """Sanity: summary methods produce the same values as the raw helpers."""
         ln_qc_sim = jnp.array([0.0, -2.0, -3.5, -4.5])
-        cumulants = EnergyCumulants(mean=jnp.zeros(4), cumulants=jnp.zeros((4, 3)))
-        beta_sim = jnp.asarray(1.0 / (BOLTZMANN_CONSTANT * 300.0))
+        cumulants = EnergyCumulants(
+            mean=jnp.zeros(4) * u.eV, cumulants=jnp.zeros((4, 3))
+        )
+        beta_sim = _beta_at(300.0)
         summary = _summary(ln_qc_sim, cumulants, beta_sim, order=1)
-        pressures = jnp.array([1e4, 1e5])
-        via_method = summary.isotherm(pressures, jnp.asarray(300.0))
+        pressures = jnp.array([1e4, 1e5]) * u.Pa
+        via_method = summary.isotherm(pressures, jnp.asarray(300.0) * u.K)
         via_function = _isotherm(
             ln_qc_sim,
             beta_sim,
             pressures,
-            jnp.asarray(300.0),
+            jnp.asarray(300.0) * u.K,
             _CO2,
         )
         npt.assert_allclose(via_method.data[0], via_function, rtol=1e-10)
@@ -625,7 +663,8 @@ class TestBatchedLadders:
             n_trials_deletion=n_trials,
         )
         cumulants = EnergyCumulants(
-            mean=jnp.array([[0.0, -0.2, -0.35, -0.5], [0.0, -0.15, -0.3, -0.44]]),
+            mean=jnp.array([[0.0, -0.2, -0.35, -0.5], [0.0, -0.15, -0.3, -0.44]])
+            * u.eV,
             cumulants=jnp.stack(
                 [
                     jnp.array([[0.0, 0.01, 0.02, 0.03], [0.0, 0.02, 0.03, 0.04]]),
@@ -635,8 +674,8 @@ class TestBatchedLadders:
                 axis=-1,
             ),
         )
-        beta_sim = 1.0 / (BOLTZMANN_CONSTANT * jnp.array([300.0, 280.0]))
-        log_fugacity_sim = jnp.array([-1.0, -0.5])
+        beta_sim = _beta_at(jnp.array([300.0, 280.0]))
+        log_fugacity_sim = _log_f(jnp.array([-1.0, -0.5]))
         return statistics, cumulants, beta_sim, log_fugacity_sim
 
     @classmethod
@@ -659,8 +698,8 @@ class TestBatchedLadders:
         )
 
     def test_batched_equals_per_system_loop(self):
-        pressures = jnp.array([1e4, 1e5, 1e6])
-        temperature = jnp.asarray(310.0)
+        pressures = jnp.array([1e4, 1e5, 1e6]) * u.Pa
+        temperature = jnp.asarray(310.0) * u.K
 
         batched = self._summary(None)
         assert len(batched.log_partition_sim) == 2
@@ -668,7 +707,9 @@ class TestBatchedLadders:
             batched.log_partition_sim,
             batched.isotherm(pressures, temperature),
             batched.isosteric_heat(pressures, temperature),
-            batched.working_capacity(jnp.asarray(1e6), jnp.asarray(1e3), temperature),
+            batched.working_capacity(
+                jnp.asarray(1e6) * u.Pa, jnp.asarray(1e3) * u.Pa, temperature
+            ),
         )
         for system in range(2):
             single = self._summary(system)
@@ -677,8 +718,10 @@ class TestBatchedLadders:
                 single.isotherm(pressures, temperature),
                 single.isosteric_heat(pressures, temperature),
                 single.working_capacity(
-                    jnp.asarray(1e6), jnp.asarray(1e3), temperature
+                    jnp.asarray(1e6) * u.Pa, jnp.asarray(1e3) * u.Pa, temperature
                 ),
             )
             for batch, one in zip(batched_results, single_results, strict=True):
-                npt.assert_array_equal(batch.data[system], one.data[0])
+                npt.assert_array_equal(
+                    magnitudes(batch.data[system]), magnitudes(one.data[0])
+                )

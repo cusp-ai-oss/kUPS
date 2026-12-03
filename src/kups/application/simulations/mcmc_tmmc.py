@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import replace
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -67,11 +65,11 @@ from kups.application.utils.propagate import (
     run_simulation_cycles,
     run_warmup_cycles,
 )
-from kups.core.constants import BOLTZMANN_CONSTANT
+from kups.core import units
 from kups.core.data import Table
 from kups.core.data.buffered import add_buffers
 from kups.core.data.index import unify_keys_by_cls
-from kups.core.lens import identity_lens
+from kups.core.lens import bind, identity_lens
 from kups.core.logging import CompositeLogger, TqdmLogger
 from kups.core.potential import (
     PotentialAsPropagator,
@@ -297,21 +295,20 @@ class EnergyMomentsObserver(Propagator[TMMCState]):
     def __call__(self, key: Array, state: TMMCState) -> TMMCState:
         del key
         energy = state.systems.data.potential_energy.total
-        return replace(
-            state,
-            energy_moments=state.energy_moments.map_data(lambda d: d.update(energy)),
+        return bind(state, lambda x: x.energy_moments.data).apply(
+            lambda moments: moments.update(energy)
         )
 
 
 def update_insertion_stats(
-    _state: Any, stats: TransitionStatistics, ln_alpha: Array
+    _state: TMMCState, stats: TransitionStatistics, ln_alpha: Array
 ) -> TransitionStatistics:
     r"""Ghost-probe insertion hook: accumulate $\ln\alpha$ into the TMMC C-matrix."""
     return stats.update_insertion(ln_alpha)
 
 
 def update_deletion_stats(
-    state: Any, stats: TransitionStatistics, ln_alpha: Array
+    state: TMMCState, stats: TransitionStatistics, ln_alpha: Array
 ) -> TransitionStatistics:
     r"""Ghost-probe deletion hook: $\ln\alpha$ accumulator, with $N=0$ masking via
     ``state.macrostate_n``."""
@@ -408,16 +405,15 @@ def make_propagator(
 
 def _reset_accumulators(state: TMMCState) -> TMMCState:
     """Zero the C-matrix and energy-moments accumulators."""
-    return replace(
-        state,
-        transition_statistics=state.transition_statistics.map_data(lambda d: d.reset()),
-        energy_moments=state.energy_moments.map_data(lambda d: d.reset()),
+    state = bind(state, lambda x: x.transition_statistics.data).apply(
+        TransitionStatistics.reset
     )
+    return bind(state, lambda x: x.energy_moments.data).apply(EnergyMoments.reset)
 
 
 def run(config: Config) -> TMMCState:
     """Initialise, warm up, and run the TMMC production loop."""
-    seed = config.run.seed or time.time_ns()
+    seed = time.time_ns() if config.run.seed is None else config.run.seed
     chain = key_chain(jax.random.key(seed))
 
     state = init_state(next(chain), config)
@@ -445,21 +441,24 @@ def run(config: Config) -> TMMCState:
     )
 
 
+def _add_row_axis(x: Array) -> Array:
+    """Prepend a length-1 axis."""
+    return x[None]
+
+
 def summarize(config: Config, state: TMMCState) -> TMMCSummary:
     r"""Regroup the per-macrostate systems into one ladder row of a :class:`TMMCSummary`."""
 
     def ladder[T](per_macrostate: T) -> Table[SystemId, T]:
         """One host row whose trailing axis is the macrostate $N$."""
-        return Table.arange(
-            jax.tree.map(lambda x: x[None], per_macrostate), label=SystemId
-        )
+        return Table.arange(jax.tree.map(_add_row_axis, per_macrostate), label=SystemId)
 
     adsorbate = config.adsorbates[0]
     systems = state.systems.data
     return TMMCSummary.from_transition_statistics(
         ladder(state.transition_statistics.data),
         cumulants=ladder(state.energy_moments.data.finalize()),
-        beta_sim=ladder(1.0 / (BOLTZMANN_CONSTANT * systems.temperature[0])),
+        beta_sim=ladder(1.0 / (units.constants.k_B * systems.temperature[0])),
         log_fugacity_sim=ladder(systems.log_fugacity[0, 0]),
         adsorbates=AdsorbateEOS.single_species(
             critical_pressure=adsorbate.critical_pressure,
@@ -470,6 +469,7 @@ def summarize(config: Config, state: TMMCState) -> TMMCSummary:
 
 
 def main() -> None:
+    """Run the TMMC simulation configured on the command line and print $\ln Q_c$."""
     cli = NanoArgs(Config)
     config = cli.parse()
     rich.print(config)
