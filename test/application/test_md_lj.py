@@ -142,7 +142,13 @@ def test_output_does_not_depend_on_block_size(block_size: int) -> None:
     expected, actual = _logged_arrays(1), _logged_arrays(block_size)
     assert actual.keys() == expected.keys()
     for name, array in expected.items():
-        npt.assert_array_equal(actual[name], array, err_msg=name)
+        if np.issubdtype(array.dtype, np.floating):
+            # A block is compiled as one program, so floats may differ by rounding.
+            npt.assert_allclose(
+                actual[name], array, rtol=1e-12, atol=1e-12, err_msg=name
+            )
+        else:
+            npt.assert_array_equal(actual[name], array, err_msg=name)
     assert max(len(array) for array in expected.values() if array.ndim) == 11
 
 
