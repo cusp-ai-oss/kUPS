@@ -12,6 +12,7 @@ from typing import NamedTuple, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
+import scipy.fft
 import scipy.optimize
 from jax import Array
 from scipy.special import erfc
@@ -655,17 +656,8 @@ def estimate_pme_mesh(
     spacing = widths.min() / order
     if error(spacing) > target:
         spacing = scipy.optimize.brentq(excess, 1e-9 * spacing, spacing)
-    mx, my, mz = (_next_2_3_5(max(order, int(np.ceil(w / spacing)))) for w in widths)
+    mx, my, mz = (
+        scipy.fft.next_fast_len(max(order, int(np.ceil(w / spacing))), real=True)
+        for w in widths
+    )
     return mx, my, mz
-
-
-def _next_2_3_5(n: int) -> int:
-    """Smallest integer of at least ``n`` without prime factors above 5."""
-    while True:
-        rest = n
-        for prime in (2, 3, 5):
-            while rest % prime == 0:
-                rest //= prime
-        if rest == 1:
-            return n
-        n += 1
