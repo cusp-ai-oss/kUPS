@@ -10,7 +10,7 @@ from typing import Protocol
 from kups.application.md.data import MDParticles, MDSystems
 from kups.core import units
 from kups.core.data import Table
-from kups.core.storage import EveryNStep, Once, WriterGroupConfig
+from kups.core.storage import WriterGroupConfig
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import dataclass
 from kups.md.observables import system_kinetic_energy
@@ -20,8 +20,10 @@ from kups.observables.stress import stress_via_virial_theorem
 class HasMDData(Protocol):
     """Protocol for states containing MD particle and system data."""
 
-    particles: Table[ParticleId, MDParticles]
-    systems: Table[SystemId, MDSystems]
+    @property
+    def particles(self) -> Table[ParticleId, MDParticles]: ...
+    @property
+    def systems(self) -> Table[SystemId, MDSystems]: ...
 
 
 @dataclass
@@ -84,13 +86,9 @@ class MDLoggedData:
     """Configuration for MD simulation logging groups.
 
     Attributes:
-        init: Logs initial state once at step 0.
+        init: Logs the state before the first production step, once.
         step: Logs thermodynamic data every step.
     """
 
-    init: WriterGroupConfig[HasMDData, InitData] = WriterGroupConfig(
-        InitData.from_state, Once()
-    )
-    step: WriterGroupConfig[HasMDData, MDStepData] = WriterGroupConfig(
-        MDStepData.from_state, EveryNStep(1)
-    )
+    init: WriterGroupConfig[MDStepData, InitData]
+    step: WriterGroupConfig[MDStepData, MDStepData]
