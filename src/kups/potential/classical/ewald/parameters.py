@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.optimize
 from jax import Array
-from scipy.special import erfc
+from scipy.special import erfc, erfcinv
 
 from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell, Periodic3D
@@ -213,13 +213,6 @@ def _minimize_on_grid(
     return candidates[np.argmin([fn(x) for x in candidates])]
 
 
-def _cutoff_for_error(
-    error: Callable[[float], float], bounds: tuple[float, float], target: float
-) -> float:
-    cutoff = _minimize_on_grid(lambda x: abs(error(x) - target), bounds)
-    return np.inf if error(cutoff) > 2 * target else cutoff
-
-
 @no_jax_tracing
 def estimate_ewald_parameters(
     charges: units.Charge,
@@ -232,8 +225,13 @@ def estimate_ewald_parameters(
 ) -> EwaldParameterEstimates:
     """Estimate cutoffs and screening for one system before JIT compilation.
 
-    Split ``epsilon_total`` equally between real and reciprocal error targets.
-    The search runs on magnitudes in the charges' base.
+    Each sum gets half of ``epsilon_total``. The error of a real cutoff
+    ``r_c`` is ``e^2 erfc(alpha r_c) / r_c``, the screened energy of two
+    elementary charges at the cutoff over ``k_e``. A reciprocal cutoff ``k_c``
+    has the error of the real cutoff ``k_c / (2 alpha^2)``, which has the same
+    RMS force error (Kolafa and Perram, Mol. Simul. 9, 351, 1992). Without a
+    fixed cutoff or screening, the screening minimizes the pair and
+    reciprocal-vector count.
 
     Args:
         charges: Charges of one system, shaped ``(n_particles,)``.
@@ -264,70 +262,54 @@ def estimate_ewald_parameters(
             stacklevel=2,
         )
     volume = float(host(cell.volume).squeeze())
-    squared_charge = np.vdot(charges_np, charges_np)
     n_particles = charges_np.size
-    max_radius = float(np.min(host(cell.perpendicular_lengths))) / 2
-    target = float(host(epsilon_total)) / 2
     scale = float(host(_SEARCH_LENGTH))
+    max_cutoff = min(20.0 * scale, float(np.min(host(cell.perpendicular_lengths))) / 2)
+    target = float(host(epsilon_total)) / 2
+    squared_unit_charge = float(host(units.constants.e)) ** 2
     lattice_length = volume ** (1 / 3)
 
-    def real_error(cutoff: float, alpha: float):
-        if cutoff <= 0 or alpha <= 0:
-            return np.inf
-        return (squared_charge / np.sqrt(n_particles)) * (erfc(alpha * cutoff) / cutoff)
+    def real_error(cutoff: float, alpha: float) -> float:
+        return squared_unit_charge * erfc(alpha * cutoff) / cutoff
 
-    def reciprocal_error(cutoff: float, alpha: float):
-        if cutoff <= 0 or alpha <= 0:
-            return np.inf
-        exponent = -(cutoff**2) / (4 * alpha**2)
-        if exponent < -700:
-            return 0.0
-        return (squared_charge * alpha / (np.sqrt(n_particles) * np.pi)) * np.exp(
-            exponent
-        )
+    def reciprocal_error(cutoff: float, alpha: float) -> float:
+        return real_error(cutoff / (2 * alpha**2), alpha)
 
-    def cutoffs(alpha: float) -> tuple[float, float]:
-        return (
-            _cutoff_for_error(
-                lambda r: real_error(r, alpha),
-                (0.01 * scale, min(20.0 * scale, max_radius)),
-                target,
-            ),
-            _cutoff_for_error(
-                lambda k: reciprocal_error(k, alpha), (0.1 / scale, 5.0 / scale), target
-            ),
-        )
+    def cutoff_for_target(alpha: float) -> float:
+        if real_error(max_cutoff, alpha) > target:
+            return np.inf
+
+        def excess(cutoff: float) -> float:
+            return real_error(cutoff, alpha) - target
+
+        return scipy.optimize.root_scalar(
+            excess, bracket=(0.01 * scale, max_cutoff)
+        ).root
 
     def total_cost(alpha: float) -> float:
-        if alpha <= 0:
+        rc = cutoff_for_target(alpha)
+        if rc == np.inf:
             return np.inf
-        rc, kc = cutoffs(alpha)
-        if rc == np.inf or kc == np.inf:
-            return np.inf
+        kc = 2 * alpha**2 * rc
         n_kvecs = (2 * kc * lattice_length / 2 / np.pi + 1) ** 3
         real_cost = rc**3 * n_particles / volume * 4 / 3 * np.pi
         return float(real_cost + n_kvecs)
 
     if fixed_cutoff is not None:
-        # erfc(alpha * cutoff) = cutoff * target fixes alpha for this cutoff.
-        def erfc_residual(z: float) -> float:
-            return abs(erfc(z) - fixed_cutoff * target)
-
-        result = scipy.optimize.minimize_scalar(erfc_residual)
-        if not result.success:
-            raise ValueError("Failed to find alpha for given real space cutoff.")
-        alpha_opt = result.x / fixed_cutoff
         rc_opt = fixed_cutoff
-        kc_opt = 2 * alpha_opt * np.sqrt(-np.log(target))
+        alpha_opt = float(erfcinv(rc_opt * target / squared_unit_charge)) / rc_opt
     else:
         alpha_opt = (
             _minimize_on_grid(total_cost, (0.001 / scale, 2 / scale), samples=400)
             if fixed_alpha is None
             else fixed_alpha
         )
-        rc_opt, kc_opt = cutoffs(alpha_opt)
-        if rc_opt <= 0 or kc_opt <= 0 or rc_opt == np.inf or kc_opt == np.inf:
-            raise ValueError("Invalid cutoff values computed")
+        rc_opt = cutoff_for_target(alpha_opt)
+        if rc_opt == np.inf:
+            raise ValueError(
+                "No real-space cutoff inside the cell reaches the target error."
+            )
+    kc_opt = 2 * alpha_opt**2 * rc_opt
 
     error_dim = units.dim_of(epsilon_total)
     return EwaldParameterEstimates(
