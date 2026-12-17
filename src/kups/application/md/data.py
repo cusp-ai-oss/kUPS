@@ -12,7 +12,7 @@ import ase
 import jax
 import jax.numpy as jnp
 from jax import Array
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from kups.application.utils.data import Scalar
 from kups.application.utils.particles import (
@@ -243,9 +243,8 @@ class MdRunConfig(BaseModel):
     """Number of production steps."""
     num_warmup_steps: int
     """Number of warmup steps before production."""
-    block_size: int = 1
-    """Production steps fused per on-device dispatch (1 = per-step). Only the last frame of
-    each block is saved, so the trajectory has num_steps // block_size frames."""
+    block_size: int = Field(default=100, ge=1)
+    """Production steps per compiled call. The output does not depend on it."""
     seed: int | None
     """Random seed for reproducibility. None for time-based."""
 

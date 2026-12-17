@@ -6,6 +6,8 @@
 import logging
 from typing import Any, Protocol
 
+import jax
+import numpy as np
 from jax import Array
 
 from kups.application.md.data import (
@@ -14,10 +16,11 @@ from kups.application.md.data import (
     MDSystems,
 )
 from kups.application.md.integrators import make_md_step_from_state
-from kups.application.md.logging import MDLoggedData
+from kups.application.md.logging import InitData, MDLoggedData, MDStepData
 from kups.application.utils.propagate import (
     make_cycle_function,
-    run_simulation_cycles,
+    make_sampled_cycle_function,
+    run_sampled_cycles,
     run_warmup_cycles,
 )
 from kups.core import units
@@ -36,16 +39,18 @@ from kups.core.potential import (
     PotentialOut,
 )
 from kups.core.propagator import (
-    LoopPropagator,
     Propagator,
     ResetOnErrorPropagator,
     SequentialPropagator,
     step_counter_propagator,
 )
-from kups.core.storage import HDF5StorageWriter
+from kups.core.storage import EveryNStep, HDF5StorageWriter, Once, WriterGroupConfig
 from kups.core.typing import IsState, ParticleId, SystemId
 from kups.core.utils.jax import key_chain
 from kups.md.integrators import Integrator
+
+# Bound on the frames one compiled call collects before they go to the writer.
+_MAX_BLOCK_BYTES = 1 << 28
 
 
 class IsMdGradients(Protocol):
@@ -163,12 +168,30 @@ def run_md[State: IsMdState](
     state = run_warmup_cycles(next(chain), cycle_fn, state, config.num_warmup_steps)
 
     logging.info("Starting MD simulation")
-    # Each cycle fuses block_size steps into one dispatch and saves its final frame, so the
-    # trajectory keeps num_steps // block_size frames (block_size=1 = one step per cycle).
-    cycle_fn = make_cycle_function(LoopPropagator(propagator, config.block_size))
-    num_cycles = config.num_steps // config.block_size
-    logger = CompositeLogger(
-        TqdmLogger(num_cycles),
-        HDF5StorageWriter(config.out_file, MDLoggedData(), state, num_cycles),
+    sample = MDStepData.from_state(state)
+    frame_bytes = sum(leaf.nbytes for leaf in jax.tree.leaves(sample))
+    steps_per_call = max(1, min(config.block_size, _MAX_BLOCK_BYTES // frame_bytes))
+    # The initial snapshot must outlive donation of the simulation buffers.
+    init = jax.tree.map(np.copy, jax.device_get(InitData.from_state(state)))
+    logged_data = MDLoggedData(
+        init=WriterGroupConfig(lambda _: init, Once()),
+        step=WriterGroupConfig(lambda sample: sample, EveryNStep(1)),
     )
-    return run_simulation_cycles(next(chain), cycle_fn, state, num_cycles, logger)
+    logger = CompositeLogger[MDStepData](
+        TqdmLogger(config.num_steps),
+        HDF5StorageWriter(
+            config.out_file,
+            logged_data,
+            sample,
+            config.num_steps,
+            compile_views=False,
+        ),
+    )
+    return run_sampled_cycles(
+        next(chain),
+        make_sampled_cycle_function(propagator, MDStepData.from_state),
+        state,
+        config.num_steps,
+        logger,
+        steps_per_call,
+    )

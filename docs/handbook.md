@@ -105,7 +105,7 @@ state = propagate_and_fix(make_cycle_function(evaluate_forces), next(chain), sta
 state = run_md(next(chain), propagator, state, config.run)
 ```
 
-The state starts without forces, so they are evaluated once before the first step. `run_md` has two phases. Warmup calls [propagate_and_fix][kups.core.propagator.propagate_and_fix] until buffer capacities stabilize. Production runs the compiled propagator with an HDF5 logger and a progress bar. Each step is one JIT call, and [buffer donation](https://docs.jax.dev/en/latest/faq.html#buffer-donation) lets JAX reuse the input state's memory for the output so the step allocates nothing new.
+The state starts without forces, so they are evaluated once before the first step. `run_md` has two phases. Warmup calls [propagate_and_fix][kups.core.propagator.propagate_and_fix] until buffer capacities stabilize. Production runs the compiled propagator with an HDF5 logger and a progress bar. Each block of `run.block_size` steps is one JIT call that returns the logged data of every step, and [buffer donation](https://docs.jax.dev/en/latest/faq.html#buffer-donation) lets JAX reuse the input state's memory for the output state.
 
 ## Where to go next
 
