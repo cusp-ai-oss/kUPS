@@ -52,9 +52,9 @@ from kups.core.potential import (
     EmptyType,
     Potential,
     PotentialOut,
-    SummedPotential,
     empty_patch_idx_view,
     sum_potentials,
+    summed_terms,
 )
 from kups.core.typing import DTypeLike, HasCell, ParticleId, SystemId
 from kups.core.utils.jax import (
@@ -1067,7 +1067,7 @@ def fuse_pair_potentials[
 ) -> Potential[State, EmptyType, EmptyType, Ptch]:
     """Replace graph pair terms with one cached, energy-only fused evaluator.
 
-    Collects ``GraphPairEnergy`` terms recursively from summed potentials;
+    Collects ``GraphPairEnergy`` terms from nested summed potentials;
     each keeps its own parameters, cutoff and group masks. Other terms,
     including scaled exclusion corrections, retain their evaluators and caches.
     Graphs must use the library's dense or cell-list radius neighbors (possibly
@@ -1084,11 +1084,8 @@ def fuse_pair_potentials[
     parameters: list[View[State, object]] = []
     remainder: list[Potential[State, EmptyType, EmptyType, Ptch]] = []
 
-    def collect(component: Potential[State, EmptyType, EmptyType, Ptch]) -> None:
-        if isinstance(component, SummedPotential):
-            for child in component.potentials:
-                collect(child)
-        elif isinstance(component, PotentialFromEnergy) and isinstance(
+    for component in summed_terms(potential):
+        if isinstance(component, PotentialFromEnergy) and isinstance(
             component.energy_fn, GraphPairEnergy
         ):
             composer = component.composer
@@ -1114,7 +1111,6 @@ def fuse_pair_potentials[
         else:
             remainder.append(component)
 
-    collect(potential)
     if not terms:
         raise ValueError("No graph pair energies found in the potential")
     pair_sum = PairEnergySum(tuple(terms))
