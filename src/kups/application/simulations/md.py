@@ -44,7 +44,11 @@ from kups.application.simulations.potentials import (
 from kups.application.utils.propagate import make_cycle_function
 from kups.core.data import Table
 from kups.core.lens import identity_lens
-from kups.core.neighborlist import UniversalNeighborlistParameters
+from kups.core.neighborlist import (
+    SkinList,
+    SkinNeighborList,
+    UniversalNeighborlistParameters,
+)
 from kups.core.propagator import propagate_and_fix
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import key_chain
@@ -87,7 +91,7 @@ def run(config: Config) -> None:
     particles, systems = Table.union(all_particles, all_systems)
 
     potential, cutoff = config.potential.build(
-        state_lens, POSITIONS_AND_CELL, particles, systems
+        state_lens, POSITIONS_AND_CELL, particles, systems, SkinNeighborList.from_state
     )
 
     base = 1 if isinstance(config.potential, TojaxPotentialConfig) else 2
@@ -99,6 +103,7 @@ def run(config: Config) -> None:
         particles=particles,
         systems=systems,
         neighborlist_params=neighborlist_params,
+        skin_list=SkinList.create(particles, systems, cutoff, config.md.skin),
         step=jnp.array([0]),
     )
     potential = merge_graph_pair_potentials(potential, state)
