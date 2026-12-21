@@ -17,6 +17,7 @@ from kups.core import units
 from kups.core.capacity import FixedCapacity
 from kups.core.cell import (
     Cell,
+    DeformedFrame,
     MatrixLogFrame,
     Periodic3D,
     PeriodicCell,
@@ -31,7 +32,7 @@ from kups.core.neighborlist import AllDenseNearestNeighborList, Edges
 from kups.core.result import as_result_function
 from kups.core.typing import ExclusionId, InclusionId, ParticleId, SystemId
 from kups.core.units import testing
-from kups.core.utils.jax import dataclass
+from kups.core.utils.jax import astype_floating, dataclass
 from kups.core.utils.kahan import KahanSummand
 from kups.potential.classical.coulomb import coulomb_vacuum_energy
 from kups.potential.classical.ewald import (
@@ -471,6 +472,27 @@ class TestEwald:
         expected = -jnp.pi / (2 * V * (alpha / A) ** 2) * Q**2 * units.constants.k_e
         testing.assert_allclose(e_net, expected, EV, rtol=1e-6)
 
+    def test_terms_keep_the_dtype_of_float32_positions(self):
+        """With float64 parameters, every term of float32 inputs is float32."""
+        positions = jnp.array([[0.0, 0.0, 0.0], [3.0, 3.0, 3.0], [6.0, 6.0, 6.0]])
+        charges = jnp.array([1.0, 1.0, 0.5])
+        cell = PeriodicCell(TriclinicFrame.from_matrix(jnp.eye(3) * 10.0 * A))
+        params = _parameters(cell, 0.4, 5.0, 1.5)
+        particles = Table.arange(_make_particle_data(positions, charges))
+        systems = _make_systems(cell[None], jnp.array([5.0]) * A)
+        edges = _build_neighborlist(particles, systems, len(charges))
+        graph = astype_floating(HyperGraph(particles, systems, edges), jnp.float32)
+        short_range = GraphPotentialInput(params, graph)
+        cloud = PointCloud(graph.particles, graph.systems)
+        energies = {
+            "short range": ewald_short_range_energy(short_range),
+            "long range": ewald_long_range_energy(EwaldLongRangeInput(cloud, params)),
+            "self": ewald_self_interaction_energy(short_range),
+            "net charge": ewald_net_charge_energy(short_range),
+        }
+        dtypes = {name: energy.data.data.dtype for name, energy in energies.items()}
+        assert dtypes == dict.fromkeys(energies, jnp.float32)
+
     def test_zero_kvector_excluded(self):
         """The k=0 reciprocal mode is excluded (prefactor 0); net charge replaces it."""
         L = 10.0
@@ -628,6 +650,42 @@ class TestEwaldParametersMake:
         inp = EwaldLongRangeInput(PointCloud(particles, systems), params)
         assert inp.kvecs.shape == params.reciprocal_lattice_shifts.data.shape
 
+    def test_deformed_cells(self):
+        """Relaxation cells, whose frame parameters differ in shape, give the
+        parameters of their triclinic cells."""
+        ids = jnp.repeat(jnp.arange(2), 8)
+        matrices = jnp.array(
+            [
+                [[20.0, 0.0, 0.0], [2.0, 19.0, 0.0], [-1.0, 1.5, 21.0]],
+                [[18.0, 0.0, 0.0], [-1.5, 17.5, 0.0], [1.0, -2.0, 19.0]],
+            ]
+        )
+        fractional = random.uniform(random.key(0), (16, 3))
+        particles = Table.arange(
+            _make_particle_data(
+                jnp.einsum("ni,nij->nj", fractional, matrices[ids]),
+                jnp.tile(jnp.array([1.0, -1.0]), 8),
+                2,
+                system_ids=ids,
+            ),
+            label=ParticleId,
+        )
+        systems = _make_systems(
+            PeriodicCell(TriclinicFrame.from_matrix(matrices * A)), jnp.full(2, 4.0)
+        )
+        deformed = bind(systems, lambda s: s.data.cell.frame).apply(
+            lambda f: DeformedFrame.from_frame(
+                f, cell_factor=jnp.full(2, 8.0), deformation=MatrixLogFrame
+            )
+        )
+        expected, actual = (
+            EwaldParameters.make(particles, s, EPS) for s in (systems, deformed)
+        )
+        for a, b in zip(
+            jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True
+        ):
+            npt.assert_allclose(a, b, rtol=1e-12)
+
     def test_interleaved_systems_ignore_buffered_rows(self, monkeypatch):
         import kups.potential.classical.ewald.parameters as parameters_module
 
@@ -775,14 +833,13 @@ class TestStructureFactorCache:
             sk, _ = structure_factor(make_input(new_pos, self._cache(sk), previous))
             return (sk, new_pos), None
 
-        @jax.jit
-        def walk(
-            positions: units.Length,
-        ) -> tuple[KahanSummand[units.Charge], units.Length]:
-            sk0, _ = structure_factor(make_input(positions))
-            return jax.lax.scan(step, (sk0, positions), (moved, deltas))[0]
-
-        sk, pos = walk(particles.data.positions)
+        # WORKAROUND: https://github.com/jax-ml/jax/issues/42758
+        # XLA miscompiles the moves as one lax.scan, so they loop on the host.
+        jit_step = jax.jit(step)
+        pos = particles.data.positions
+        sk, _ = structure_factor(make_input(pos))
+        for move in zip(np.asarray(moved), np.asarray(deltas), strict=True):
+            (sk, pos), _ = jit_step((sk, pos), move)
         # Without compensation only the running sum survives, as before this change.
         return (sk.total if compensated else sk.value), pos
 

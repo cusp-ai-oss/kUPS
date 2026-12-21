@@ -47,7 +47,7 @@ from kups.core.typing import (
     ParticleId,
     SystemId,
 )
-from kups.core.utils.jax import dataclass, field, jit, tree_map
+from kups.core.utils.jax import astype_floating, dataclass, field, jit, tree_map
 from kups.potential.common.energy import InputConstructor
 from kups.potential.common.pair import PairBatch, PairEnergy, PairTerm
 
@@ -250,7 +250,10 @@ def graph_pair_energies[Params, Part: HasPositionsAndSystemIndex, Feat](
     inclusion: Array,
     exclusion: Array,
 ) -> units.Energy:
-    """Evaluate pair terms on compacted edges with their remaining group masks."""
+    """Evaluate pair terms on compacted edges with their remaining group masks.
+
+    Pairs are evaluated in the dtype of the positions.
+    """
     particles = graph.particles[graph.edges.indices]
     system = particles.system[:, 0]
     valid = (
@@ -264,10 +267,17 @@ def graph_pair_energies[Params, Part: HasPositionsAndSystemIndex, Feat](
     rij, r2 = jax.lax.optimization_barrier((rij, (rij**2).sum(-1)))
     pairs = PairBatch(rij, r2, system, valid, inclusion, exclusion)
     features = graph.particles.map_data(pair.features)[graph.edges.indices]
+
+    def first(x: Array) -> Array:
+        return x[:, 0]
+
+    def second(x: Array) -> Array:
+        return x[:, 1]
+
     return pair.evaluate(
-        parameters,
-        tree_map(lambda x: x[:, 0], features),
-        tree_map(lambda x: x[:, 1], features),
+        astype_floating(parameters, graph.particles.data.positions.dtype),
+        tree_map(first, features),
+        tree_map(second, features),
         pairs,
     )
 
@@ -336,9 +346,9 @@ POINTCLOUD_GEOMETRY = lens(_pointcloud_geometry)
 """Geometry adapter shared by graph, fused, and reciprocal-space inputs."""
 
 
-GRAPH_GEOMETRY: Lens[IsGraphInput, Geometry] = lens(lambda inp: inp.graph).nest(
-    POINTCLOUD_GEOMETRY
-)
+GRAPH_GEOMETRY: Lens[IsGraphInput, Geometry] = lens(
+    lambda inp: inp.graph, cls=IsGraphInput
+).nest(POINTCLOUD_GEOMETRY)
 """Adapter from a graph-bearing potential input to ``Geometry``."""
 
 

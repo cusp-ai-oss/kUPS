@@ -184,11 +184,13 @@ class EwaldCachePatch[State, Gradient, Hessian](Patch[State]):
         """
         mask = accept[self.system_idx]
         update = (self.new_structure_factor, self.new_prefactor)
+
+        def select(new: Array, old: Array) -> Array:
+            return where_broadcast_last(mask, new, old)
+
         return self.lens.focus(lambda c: (c.structure_factor, c.prefactor)).apply(
             state,
-            lambda current: jax.tree.map(
-                lambda new, old: where_broadcast_last(mask, new, old), update, current
-            ),
+            lambda current: jax.tree.map(select, update, current),
         )
 
 
@@ -219,13 +221,13 @@ class EwaldCacheDeltaPatch[State, Gradient, Hessian](Patch[State]):
         """
         mask = accept[self.system_idx]
         delta = self.structure_factor_delta
+
+        def select(new: Array, old: Array) -> Array:
+            return where_broadcast_last(mask, new, old)
+
         return self.lens.focus(lambda cache: cache.structure_factor).apply(
             state,
-            lambda old_sf: jax.tree.map(
-                lambda new, old: where_broadcast_last(mask, new, old),
-                old_sf + delta,
-                old_sf,
-            ),
+            lambda old_sf: jax.tree.map(select, old_sf + delta, old_sf),
         )
 
 
@@ -297,15 +299,15 @@ def ewald_self_interaction_energy(
         inp: Particle graph and per-system screening parameters.
 
     Returns:
-        Per-system self-interaction energies and an identity patch.
+        Per-system self-interaction energies, in the dtype of the positions, and
+        an identity patch.
     """
     sys_idx = inp.graph.systems.index
+    particles = inp.graph.particles.data
     energies = _self_energy(
-        inp.graph.particles.data.system.sum_over(inp.graph.particles.data.charges**2)[
-            sys_idx
-        ],
+        particles.system.sum_over(particles.charges**2)[sys_idx],
         inp.parameters.alpha[sys_idx],
-    )
+    ).astype(particles.positions.dtype)
     return WithPatch(Table.arange(energies, label=SystemId), IdPatch[Any]())
 
 
@@ -345,7 +347,8 @@ def ewald_short_range_pair_kernel(
         screened = units.apply(erfc_over, argument, dists, dim=units.WAVENUMBER)
     else:
         screened = jax.lax.erfc(argument) / dists
-    return units.constants.k_e * charges_i * charges_j * screened
+    k_e = units.constants.k_e.astype(screened.dtype)
+    return k_e * charges_i * charges_j * screened
 
 
 ewald_short_range_pair = PairEnergy[EwaldParameters, IsEwaldPointData, units.Charge](
@@ -777,7 +780,8 @@ def ewald_net_charge_energy(
         inp: Particle graph and per-system screening parameters.
 
     Returns:
-        Per-system neutralizing-background energies and an identity patch.
+        Per-system neutralizing-background energies, in the dtype of the
+        positions, and an identity patch.
     """
     sys_idx = inp.graph.systems.index
     particles = inp.graph.particles.data
@@ -787,7 +791,7 @@ def ewald_net_charge_energy(
             inp.parameters.alpha[sys_idx], inp.graph.systems.data.cell.volume
         )
         * net_charge**2
-    )
+    ).astype(particles.positions.dtype)
     return WithPatch(Table.arange(energies, label=SystemId), IdPatch[Any]())
 
 
@@ -800,7 +804,8 @@ def ewald_long_range_energy[State](
         inp: Current particles, reciprocal parameters and optional incremental cache.
 
     Returns:
-        Per-system energies with the structure-factor acceptance patch.
+        Per-system energies, in the dtype of the positions, with the
+        structure-factor acceptance patch.
     """
     if inp.changes_from_prev is not None and inp.cache is not None:
         delta = structure_factor_delta(inp)
@@ -813,7 +818,8 @@ def ewald_long_range_energy[State](
     assert energy.shape == (inp.point_cloud.batch_size,), (
         f"Expected energy shape {(inp.point_cloud.batch_size,)} but got {energy.shape}."
     )
-    return WithPatch(Table.arange(energy, label=SystemId), patch)
+    dtype = inp.point_cloud.particles.data.positions.dtype
+    return WithPatch(Table.arange(energy.astype(dtype), label=SystemId), patch)
 
 
 @dataclass
@@ -953,7 +959,9 @@ def make_ewald_short_range_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1004,7 +1012,9 @@ def make_ewald_long_range_potential[
             parameters=parameter_lens,
             cache=cache_lens,
         ),
-        gradient_lens=lens(lambda x: x.point_cloud).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.point_cloud, cls=EwaldLongRangeInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens.focus(lambda x: x.long_range) if cache_lens else None,
         hessian_idx_view=hessian_idx_view,
@@ -1075,7 +1085,9 @@ def make_ewald_self_interaction_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1149,7 +1161,9 @@ def make_ewald_net_charge_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1246,9 +1260,11 @@ def _exclusion_coefficients[State](
         templates.positions[:, None] - templates.positions[None, :], axis=-1
     )
     same_motif = jnp.equal(*Index.match(motif[:, None], motif[None, :]))
-    diameter = units.apply(
-        lambda d: jnp.where(same_motif, d, 0).max(initial=0), distance
-    )
+
+    def largest_in_motif(d: Array) -> Array:
+        return jnp.where(same_motif, d, 0).max(initial=0)
+
+    diameter = units.apply(largest_in_motif, distance)
     fixed_exclusions = (
         composition.fixed_system.valid_mask & particles.exclusion.valid_mask
     ).any()
@@ -1334,7 +1350,9 @@ def make_ewald_exclusion_correction_potential[
     exclusion_correction = PotentialFromEnergy(
         energy_fn=pairwise_coulomb_energy,
         composer=LocalSumComposer(GraphInputConstructor(excl_rg, lambda x: None)),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,

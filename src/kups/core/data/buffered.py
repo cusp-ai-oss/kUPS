@@ -100,7 +100,6 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
             from the data.
     """
 
-    # pyrefly: ignore [invalid-variance]
     view: Callable[[TData], Index[Any]] = field(static=True)
 
     # Flattened leaves are already sanitized, so unflatten runs only the
@@ -136,6 +135,26 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
         data = first_true_indices(~self.occupation, n, len(self.keys))
         return Index(self.keys, data)
 
+    @overload
+    @classmethod
+    # pyrefly: ignore[bad-override]  # without `view`, data needs a `.system` index
+    def arange[L: SupportsSorting, D: HasSystemIndex](
+        cls,
+        data: D,
+        *,
+        num_occupied: int | None = None,
+        label: Callable[[int], L] = int,
+    ) -> Buffered[L, D]: ...
+    @overload
+    @classmethod
+    def arange[L: SupportsSorting, D](
+        cls,
+        data: D,
+        *,
+        num_occupied: int | None = None,
+        label: Callable[[int], L] = int,
+        view: Callable[[D], Index[Any]],
+    ) -> Buffered[L, D]: ...
     @classmethod
     @override
     def arange[L: SupportsSorting, D](
@@ -144,7 +163,7 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
         *,
         num_occupied: int | None = None,
         label: Callable[[int], L] = int,
-        view: Callable[[D], Index[Any]] = system_view,
+        view: Callable[[Any], Index[Any]] = system_view,
     ) -> Buffered[L, D]:
         """Create a ``Buffered`` with integer labels ``(0, 1, ..., n-1)``.
 
@@ -174,9 +193,19 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
             index, data, view, _cls=label if isinstance(label, type) else None
         )
 
+    @overload
+    @classmethod
+    def full[D: HasSystemIndex](
+        cls, table: Table[TLabel, D]
+    ) -> Buffered[TLabel, D]: ...
+    @overload
     @classmethod
     def full[D](
-        cls, table: Table[TLabel, D], *, view: Callable[[D], Index[Any]] = system_view
+        cls, table: Table[TLabel, D], *, view: Callable[[D], Index[Any]]
+    ) -> Buffered[TLabel, D]: ...
+    @classmethod
+    def full[D](
+        cls, table: Table[TLabel, D], *, view: Callable[[Any], Index[Any]] = system_view
     ) -> Buffered[TLabel, D]:
         """Create a fully-occupied ``Buffered`` from a ``Table``.
 
@@ -189,13 +218,23 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
         """
         return Buffered(table.keys, table.data, view)
 
+    @overload
+    @classmethod
+    def pad[L: int, D: HasSystemIndex](
+        cls, table: Table[L, D], num_free: int
+    ) -> Buffered[L, D]: ...
+    @overload
+    @classmethod
+    def pad[L: int, D](
+        cls, table: Table[L, D], num_free: int, *, view: Callable[[D], Index[Any]]
+    ) -> Buffered[L, D]: ...
     @classmethod
     def pad[L: int, D](
         cls,
         table: Table[L, D],
         num_free: int,
         *,
-        view: Callable[[D], Index[Any]] = system_view,
+        view: Callable[[Any], Index[Any]] = system_view,
     ) -> Buffered[L, D]:
         """Convert a ``Table`` to a ``Buffered`` with extra free rows.
 
@@ -214,7 +253,11 @@ class Buffered(Table[TLabel, TData], Generic[TLabel, TData]):
         n = len(table)
         L_t = table.cls
         new_idx = tuple(map(L_t, range(n, num_free + n)))
-        new_data = jax.tree.map(lambda x: pad_axis(x, (0, num_free), 0), table.data)
+
+        def pad_rows(x: Array) -> Array:
+            return pad_axis(x, (0, num_free), 0)
+
+        new_data = jax.tree.map(pad_rows, table.data)
         # Ensure the viewed leaf has OOB for padded entries.
         if num_free > 0:
             mask = jnp.arange(n + num_free) < n
@@ -377,9 +420,11 @@ def add_buffers(
         item: tuple[Table[Any, Any], int, Callable[[Any], Index[Any]]],
     ) -> Table[Any, Any]:
         idx, pad, _view = item
-        empty = tree_map(
-            lambda x: jnp.zeros_like(x, shape=(pad, *x.shape[1:])), idx.data
-        )
+
+        def zero_rows(x: Array) -> Array:
+            return jnp.zeros_like(x, shape=(pad, *x.shape[1:]))
+
+        empty = tree_map(zero_rows, idx.data)
         return Table.arange(empty, label=idx.cls)
 
     def to_buffered(
@@ -399,12 +444,16 @@ def add_buffers(
     padded = list(map(generate_padding, normalized))
     # Set keys for padded tables to match their sizes.
     keys = {t.cls: t.keys for t in padded}
-    padded = tree_map(
-        lambda x: (
+
+    def relabel(x: object) -> object:
+        return (
             x.update_labels(keys[x.cls], allow_missing=True)
             if isinstance(x, Index) and x.cls in keys
             else x
-        ),
+        )
+
+    padded = tree_map(
+        relabel,
         padded,
         is_leaf=lambda x: isinstance(x, Index),
     )

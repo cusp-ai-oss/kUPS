@@ -270,7 +270,9 @@ class MdParameters(BaseModel):
     minimum_scale_factor: float
     """Minimum allowed box scaling factor per barostat step (dimensionless)."""
     integrator: Integrator
-    """Integration algorithm to use."""
+    """Integration algorithm to use. ``"csvr_npt_euler"`` is ``"csvr_npt"`` with the
+    Euler barostat integrator of Bernetti & Bussi (2020, Sec. II.4): one force
+    evaluation per step instead of two, for slow barostats."""
     initialize_momenta: bool = False
     """If True, initialize momenta from Maxwell-Boltzmann distribution."""
 
@@ -445,7 +447,7 @@ def _build_integrator_params(
                 temperature=temperature,
                 thermostat_time_constant=config.thermostat_time_constant[None],
             )
-        case "csvr_npt":
+        case "csvr_npt" | "csvr_npt_euler":
             return CSVRNPTParams(
                 time_step=time_step,
                 temperature=temperature,
@@ -460,10 +462,11 @@ def _build_integrator_params(
             kappa = config.compressibility[None]
             gamma = config.friction_coefficient[None]
             barostat_mass = _gao_barostat_mass(cell.vectors, kappa, tau_P)
-            barostat_friction = units.apply(
-                lambda g: jnp.tril(jnp.broadcast_to(g, barostat_mass.shape)),
-                gamma[..., None, None],
-            )
+
+            def lower_triangle(g: Array) -> Array:
+                return jnp.tril(jnp.broadcast_to(g, barostat_mass.shape))
+
+            barostat_friction = units.apply(lower_triangle, gamma[..., None, None])
             return BAOABNPTLangevinParams(
                 time_step=time_step,
                 temperature=temperature,
