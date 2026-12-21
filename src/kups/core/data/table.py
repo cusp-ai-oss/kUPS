@@ -1,15 +1,17 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""``Table``, a primary-key column paired with a pytree of per-row data."""
+
 from __future__ import annotations
 
+import itertools
+from collections.abc import Callable, Sequence
 from typing import (
     Any,
-    Callable,
     Generic,
     Protocol,
     Self,
-    Sequence,
     TypeVar,
     cast,
     no_type_check,
@@ -25,7 +27,7 @@ from kups.core.data.batched import Batched
 from kups.core.data.index import (
     Index,
     SupportsSorting,
-    _format_keys,
+    format_keys,
 )
 from kups.core.lens import BoundLens, View, bind
 from kups.core.utils.functools import identity
@@ -43,26 +45,50 @@ TData = TypeVar("TData", covariant=True)
 
 
 class SupportsAdd[T](Protocol):
+    """Type whose ``+`` with a ``T`` returns its own type."""
+
     def __add__(self, other: T) -> Self: ...
 
 
+class SupportsRAdd[T, R](Protocol):
+    """Type whose reflected ``+`` with a ``T`` returns an ``R``."""
+
+    def __radd__(self, other: T, /) -> R: ...
+
+
+class SupportsRMul[T, R](Protocol):
+    """Type whose reflected ``*`` with a ``T`` returns an ``R``."""
+
+    def __rmul__(self, other: T, /) -> R: ...
+
+
 class SupportsSub[T](Protocol):
+    """Type whose ``-`` with a ``T`` returns its own type."""
+
     def __sub__(self, other: T) -> Self: ...
 
 
 class SupportsMul[T](Protocol):
+    """Type whose ``*`` with a ``T`` returns its own type."""
+
     def __mul__(self, other: T) -> Self: ...
 
 
 class SupportsTrueDiv[T](Protocol):
+    """Type whose ``/`` with a ``T`` returns its own type."""
+
     def __truediv__(self, other: T) -> Self: ...
 
 
 class SupportsGt[T](Protocol):
+    """Type whose ``>`` with a ``T`` returns its own type, as for arrays."""
+
     def __gt__(self, other: T) -> Self: ...
 
 
 class SupportsFloorDiv[T](Protocol):
+    """Type whose ``//`` with a ``T`` returns its own type."""
+
     def __floordiv__(self, other: T) -> Self: ...
 
 
@@ -125,14 +151,14 @@ class Table(Batched, Generic[TKey, TData]):
         updated_data = _broadcast_rows(self.data, len(self.keys))
         assert all(type(x) is self.cls for x in self.keys), (
             f"Key type mismatch: expected {self.cls.__name__}, "
-            f"got {set(type(x).__name__ for x in self.keys)}."
+            f"got {sorted({type(x).__name__ for x in self.keys})}."
         )
         object.__setattr__(self, "_cls", self.cls)
         object.__setattr__(self, "data", updated_data)
 
     @override
     def __str__(self) -> str:
-        keys_str = _format_keys(self.keys)
+        keys_str = format_keys(self.keys)
         return f"Table({self.cls.__name__}, keys={keys_str}, data={self.data})"
 
     @classmethod
@@ -197,7 +223,10 @@ class Table(Batched, Generic[TKey, TData]):
         return bind(self.data).at(index.indices_in(self.keys), args=args)
 
     def update[D](
-        self: Table[TKey, D], index: Index[TKey], data: D, **kwargs: Any
+        self: Table[TKey, D],
+        index: Index[TKey],
+        data: D,
+        **kwargs: Any,  # noqa: ANN401
     ) -> Table[TKey, D]:
         """Write ``data`` into rows selected by ``index``."""
         return (
@@ -218,8 +247,7 @@ class Table(Batched, Generic[TKey, TData]):
         new_data = self[index]
         new_idx = tuple(map(self.cls, range(len(index))))
         with no_post_init():
-            result = bind(self, lambda x: (x.keys, x.data)).set((new_idx, new_data))
-        return result
+            return bind(self, lambda x: (x.keys, x.data)).set((new_idx, new_data))
 
     def update_if[D, F, L: SupportsSorting](
         self: Table[TKey, D],
@@ -381,15 +409,16 @@ class Table(Batched, Generic[TKey, TData]):
         Example::
 
             >>> species = Table(("H", "O"), jnp.array([1, 8]))
-            >>> masses  = Table.new(("O", "H"), jnp.array([16.0, 1.0]))
+            >>> masses  = Table.new(("O", "H"), jnp.array([16.0, 1.0]) * u.amu)
             >>> joined  = Table.join(species, masses)
-            >>> joined.data  # (array([1, 8]), array([1.0, 16.0]))
+            >>> joined.data  # (array([1, 8]), [1.0, 16.0] amu)
         """
         if not others:
             raise ValueError("merge_tables requires at least two arguments")
-        base, *others = Table.broadcast(base, *others)  # type: ignore
+        # pyrefly: ignore[bad-assignment]
+        base, *others = Table.broadcast(base, *others)
 
-        def _align(other: Table[Any, Any], i: int) -> Any:
+        def _align(other: Table[Any, Any], i: int) -> Any:  # noqa: ANN401
             if other.keys == base.keys:
                 return other.data
             if set(other.keys) != set(base.keys):
@@ -404,7 +433,10 @@ class Table(Batched, Generic[TKey, TData]):
 
     def __iter__(self):
         def data_slice(i: int) -> TData:
-            return tree_map(lambda x: x[i], self.data)
+            def take_row(x: Array) -> Array:
+                return x[i]
+
+            return tree_map(take_row, self.data)
 
         yield from ((key, data_slice(i)) for i, key in enumerate(self.keys))
 
@@ -419,7 +451,11 @@ class Table(Batched, Generic[TKey, TData]):
             step: Step size (default 1).
         """
         s = slice(start, end, step)
-        data = tree_map(lambda x: x[s], self.data)
+
+        def take_slice(x: Array) -> Array:
+            return x[s]
+
+        data = tree_map(take_slice, self.data)
         index = self.keys[s]
         return Table(index, data, _cls=self.cls)
 
@@ -459,6 +495,11 @@ class Table(Batched, Generic[TKey, TData]):
     def __add__(self, other: Any) -> Table[TKey, TData]:
         return _table_operator(lambda a, b: a + b, self, other)
 
+    def __radd__[D, R](
+        self: Table[TKey, SupportsRAdd[D, R]], other: D
+    ) -> Table[TKey, R]:
+        return _table_operator(lambda a, b: b + a, self, other)
+
     @overload
     def __sub__(
         self: Table[TKey, SupportsSub[TData]], other: Table[TKey, TData]
@@ -480,6 +521,11 @@ class Table(Batched, Generic[TKey, TData]):
     ) -> Table[TKey, TData]: ...
     def __mul__(self, other: Any) -> Table[TKey, TData]:
         return _table_operator(lambda a, b: a * b, self, other)
+
+    def __rmul__[D, R](
+        self: Table[TKey, SupportsRMul[D, R]], other: D
+    ) -> Table[TKey, R]:
+        return _table_operator(lambda a, b: b * a, self, other)
 
     @overload
     def __truediv__(
@@ -599,14 +645,13 @@ class Table(Batched, Generic[TKey, TData]):
         )
 
         new_index = tuple(map(cls, range(max_size)))
+
+        def broadcast_rows(y: Array) -> Array:
+            return jnp.broadcast_to(y, (max_size, *y.shape[1:]))
+
         result = [
             bind(i, lambda x: (x.keys, x.data)).set(
-                (
-                    new_index,
-                    tree_map(
-                        lambda y: jnp.broadcast_to(y, (max_size, *y.shape[1:])), i.data
-                    ),
-                )
+                (new_index, tree_map(broadcast_rows, i.data))
             )
             for i in items
         ]
@@ -700,7 +745,9 @@ class Table(Batched, Generic[TKey, TData]):
         """
         n = len(groups[0])
         assert all(len(g) == n for g in groups), "All groups must have the same length"
-        groups = tuple(zip(*map(lambda x: Table.match(*x), zip(*groups))))
+        groups = tuple(
+            zip(*(Table.match(*x) for x in zip(*groups, strict=True)), strict=True)
+        )
 
         def _key_type(group: Sequence[Table[Any, Any]]) -> type | None:
             for item in group:
@@ -722,7 +769,7 @@ class Table(Batched, Generic[TKey, TData]):
                 offsets[lt].append(acc)
                 acc += len(item)
 
-        def _shift_key(key: SupportsSorting, off: int) -> Any:
+        def _shift_key(key: SupportsSorting, off: int) -> SupportsSorting:
             return type(key)(int(key) + off) if isinstance(key, int) else key
 
         def _concat_leaves[K: int](*leaves: Index[K] | Array) -> Index[K] | Array:
@@ -740,7 +787,9 @@ class Table(Batched, Generic[TKey, TData]):
             leaves = cast(tuple[Array, ...], leaves)
             return jnp.concatenate(leaves, axis=0)
 
-        is_index = lambda x: isinstance(x, Index)  # noqa: E731
+        def is_index(x: object) -> bool:
+            return isinstance(x, Index)
+
         results: list[Table[Any, Any]] = []
         for group in groups:
             lt = _key_type(group)
@@ -828,15 +877,14 @@ class Table(Batched, Generic[TKey, TData]):
         """
         indices = {g.cls: g.keys for g in groups}
 
-        def traversal(x: Any) -> Any:
+        def traversal(x: Any) -> Any:  # noqa: ANN401
             if not isinstance(x, Index):
                 return x
             if x.cls in indices:
                 return x.update_labels(indices[x.cls])
             return x
 
-        result = tree_map(traversal, groups, is_leaf=lambda x: isinstance(x, Index))
-        return result
+        return tree_map(traversal, groups, is_leaf=lambda x: isinstance(x, Index))
 
     @staticmethod
     @overload
@@ -901,7 +949,7 @@ def _check_keys(keys: tuple[Any, ...]) -> None:
     Raises:
         ValueError: If ``keys`` is unsorted or contains duplicates.
     """
-    for a, b in zip(keys, keys[1:]):
+    for a, b in itertools.pairwise(keys):
         if b < a:
             raise ValueError(
                 f"Primary keys must be sorted, got {a!r} before {b!r}. "
@@ -928,7 +976,7 @@ def _broadcast_rows[D](data: D, n: int) -> D:
         ValueError: If a leaf's leading axis is neither ``n`` nor 1.
     """
 
-    def _leaf(leaf: Any) -> Any:
+    def _leaf(leaf: Any) -> Any:  # noqa: ANN401
         if isinstance(leaf, (Index, Table)):
             return leaf
         dim = leaf.shape[0]

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from jax import Array
 
+from kups.core import units
 from kups.core.assertion import (
     ELEMENTWISE_MAX,
     FIRST_FAILURE,
@@ -28,6 +29,7 @@ from kups.core.assertion import (
 from kups.core.capacity import CapacityError, LensCapacityFix
 from kups.core.lens import lens
 from kups.core.utils.jax import dataclass
+from test.units import A
 
 
 class SimpleState(NamedTuple):
@@ -956,6 +958,25 @@ class TestAssertionValidation:
         result, _ = test_fn(jnp.array(-1.0))
         assert not result
 
+    @pytest.mark.parametrize("predicate", [False, True])
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_literal_predicates_are_normalized(
+        self, predicate: bool, compiled: bool
+    ) -> None:
+        @with_runtime_assertions
+        def checked(x: Array) -> Array:
+            runtime_assert(jnp.array(predicate), "constant predicate")
+            runtime_assert(x > 0, "dynamic predicate")
+            return check_assertions(x)
+
+        fn = jax.jit(checked) if compiled else checked
+        for value in (-1.0, 1.0):
+            passed, assertions = fn(jnp.array(value))
+            assert bool(passed) == (predicate and value > 0)
+            assert len(assertions) == 2
+            assert isinstance(assertions[0].predicate, Array)
+            assert bool(assertions[0].predicate) == predicate
+
     def test_check_assertions_under_jit_and_scan(self):
         """Test that check_assertions is traceable by jit and scan."""
         assert jax.jit(lambda x: (check_assertions(x), x + 1)[1])(
@@ -1605,3 +1626,16 @@ class TestLoopMerge:
     def test_loop_merge_is_kept_on_the_assertion(self):
         (a,) = _scan_over(_LOOP_XS, loop_merge=FIRST_FAILURE)
         assert a.loop_merge is FIRST_FAILURE
+
+
+def test_quantities_bind_as_magnitudes():
+    """A length in ``fmt_args`` reaches the primitives as its magnitudes."""
+    x = jnp.array([1.0, -2.0]) * A
+
+    def f(x: units.Length) -> Array:
+        runtime_assert(jnp.all(x.value > 0), "got {v}", fmt_args={"v": x})
+        return check_assertions(x.value)
+
+    ok, (assertion,) = with_runtime_assertions(f)(x)
+    assert not ok
+    np.testing.assert_array_equal(assertion.fmt_args["v"], x.to(A))

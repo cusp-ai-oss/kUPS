@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.data import Index, Table
 from kups.core.lens import View
 from kups.core.neighborlist.masks import ExclusionMask, InBoundsMask, InclusionMatchMask
@@ -29,8 +30,8 @@ class PairBatch(NamedTuple):
     sanitized before a consumer evaluates singular pair kernels.
     """
 
-    rij: Array
-    r2: Array
+    rij: units.Length
+    r2: units.Area
     system: Index[SystemId]
     valid: Array
     inclusion: Array
@@ -52,9 +53,11 @@ class PairBatch(NamedTuple):
         """
         keys, queries = ctx.endpoints(batch)
         if query_lanes is not None:
-            queries = jax.tree.map(
-                lambda x: jnp.repeat(x, query_lanes, axis=0), ctx.edge_query_table.data
-            )
+
+            def repeat_lanes(x: Array) -> Array:
+                return jnp.repeat(x, query_lanes, axis=0)
+
+            queries = jax.tree.map(repeat_lanes, ctx.edge_query_table.data)
         key_system, query_system = Index.match(keys.system, queries.system)
         valid = InBoundsMask()(batch, ctx) & (key_system == query_system)
         delta = keys.positions - queries.positions - batch.edges.shifts[:, 0]
@@ -66,14 +69,16 @@ class PairBatch(NamedTuple):
         else:
             query_table = ctx.edge_query_table
             delta = delta.reshape(query_table.size, query_lanes, 3)
+
+            def add_lane_axis(x: Array) -> Array:
+                return x[:, None]
+
             # Keep the frame's diagonal/triangular structure and share it across
             # lanes. A dense batched matmul can become a separate GPU BLAS call,
             # materializing pair vectors instead of fusing with the pair kernel.
-            query_frames = jax.tree.map(
-                lambda x: x[:, None], frames[query_table.data.system]
-            )
-            rij = query_frames.to_real(delta).reshape(-1, 3)
-        r2 = jnp.sum(rij**2, axis=-1)
+            query_frames = jax.tree.map(add_lane_axis, frames[query_table.data.system])
+            rij = query_frames.to_real(delta).reshape((-1, 3))
+        r2 = units.sum(rij**2, axis=-1)
         return cls(
             rij,
             r2,
@@ -110,11 +115,11 @@ class PairKernel[Params, Feat](Protocol):
         parameters: Params,
         features_i: Feat,
         features_j: Feat,
-        rij: Array,
-        r2: Array,
+        rij: units.Length,
+        r2: units.Area,
         system: Index[SystemId],
         /,
-    ) -> Array:
+    ) -> units.Energy:
         """Evaluate the interaction without reducing its pair axes.
 
         Args:
@@ -127,7 +132,7 @@ class PairKernel[Params, Feat](Protocol):
             system: System ids for selecting per-system parameters.
 
         Returns:
-            Energies with shape ``pair_shape``, in the potential's energy units.
+            Energies with shape ``pair_shape``.
         """
         ...
 
@@ -164,7 +169,7 @@ class PairTerm[Params, Part, Feat](Protocol):
         ...
 
     @property
-    def cutoffs(self) -> View[Params, Table[SystemId, Array]]:
+    def cutoffs(self) -> View[Params, Table[SystemId, units.Length]]:
         """Select per-system search radii; a singleton table applies to all systems."""
         ...
 
@@ -184,7 +189,7 @@ class PairTerm[Params, Part, Feat](Protocol):
         left: Feat,
         right: Feat,
         pairs: PairBatch,
-    ) -> Array:
+    ) -> units.Energy:
         """Return pair energies after applying this term's cutoff and masks.
 
         ``left`` and ``right`` contain endpoint features broadcastable over
@@ -228,15 +233,23 @@ class PairEnergy[Params, Part, Feat]:
     Terms use a shared particle type; ``with_particles(view)`` adapts each
     feature selector to that type before adding them.
 
-    Set ``inclusion=False`` to interact across inclusion groups within a
-    system, and ``exclusion=False`` to include same-group pairs. Exclusions
-    apply to the closest image; other periodic copies remain eligible.
-    Zero-shift self pairs and inactive particles are always excluded.
+    Exclusions apply to the closest image; other periodic copies remain
+    eligible. Zero-shift self pairs and inactive particles are always excluded.
+
+    Attributes:
+        kernel: ``(parameters, left, right, rij, r2, system) -> energy`` for each
+            pair that passes the masks.
+        features: Selects the per-particle features passed to the kernel.
+        cutoffs: Selects the per-system cutoff from the parameters.
+        inclusion: Restrict pairs to the same inclusion group; ``False``
+            interacts across inclusion groups within a system.
+        exclusion: Drop pairs in the same exclusion group; ``False`` includes
+            them.
     """
 
     kernel: PairKernel[Params, Feat] = field(static=True)
     features: View[Part, Feat] = field(static=True)
-    cutoffs: View[Params, Table[SystemId, Array]] = field(static=True)
+    cutoffs: View[Params, Table[SystemId, units.Length]] = field(static=True)
     inclusion: bool = field(static=True, default=True)
     exclusion: bool = field(static=True, default=True)
 
@@ -257,7 +270,7 @@ class PairEnergy[Params, Part, Feat]:
         left: Feat,
         right: Feat,
         pairs: PairBatch,
-    ) -> Array:
+    ) -> units.Energy:
         cutoffs = self.cutoffs(parameters)
         cutoff = cutoffs.data[0] if cutoffs.size == 1 else cutoffs[pairs.system]
         keep = pairs.valid & (pairs.r2 < cutoff**2)
@@ -265,20 +278,12 @@ class PairEnergy[Params, Part, Feat]:
             keep &= pairs.inclusion
         if self.exclusion:
             keep &= pairs.exclusion
-        rij = jnp.where(keep[..., None], pairs.rij, 1.0)
-        r2 = jnp.where(keep, pairs.r2, 3.0)
-        return jnp.where(
-            keep,
-            self.kernel(
-                parameters,
-                left,
-                right,
-                rij,
-                r2,
-                pairs.system,
-            ),
-            0.0,
-        )
+        # Dropped pairs get a finite stand-in geometry, r = (1, 1, 1) in the base.
+        stand_in = units.ones_like(pairs.rij)
+        rij = units.where(keep[..., None], pairs.rij, stand_in)
+        r2 = units.where(keep, pairs.r2, units.sum(stand_in**2, axis=-1))
+        energy = self.kernel(parameters, left, right, rij, r2, pairs.system)
+        return units.where(keep, energy, units.zeros_like(energy))
 
     def with_particles[Outer](
         self, view: View[Outer, Part]
@@ -317,6 +322,9 @@ class PairEnergySum[Params, Part, Feat]:
     feature tuple comes from, and is passed back to, the term at the same
     position. ``Feat`` retains the union of the terms' concrete feature types.
     ``from_term`` starts a sum from any implementation of ``PairTerm``.
+
+    Attributes:
+        terms: Pair terms in summation order.
     """
 
     terms: tuple[PairTerm[Params, Part, Feat], ...] = field(static=True)
@@ -353,12 +361,14 @@ class PairEnergySum[Params, Part, Feat]:
     def exclusion(self) -> bool:
         return all(term.exclusion for term in self.terms)
 
-    def cutoffs(self, parameters: Params, /) -> Table[SystemId, Array]:
+    def cutoffs(self, parameters: Params, /) -> Table[SystemId, units.Length]:
         tables = [term.cutoffs(parameters) for term in self.terms]
         # A singleton cutoff broadcasts to every system, as elsewhere in kUPS.
         target = max(tables, key=lambda t: t.size)
         return target.set_data(
-            jnp.stack([Table.broadcast_to(t, target).data for t in tables]).max(axis=0)
+            units.stack([Table.broadcast_to(t, target).data for t in tables]).max(
+                axis=0
+            )
         )
 
     def evaluate(
@@ -367,7 +377,7 @@ class PairEnergySum[Params, Part, Feat]:
         left: tuple[Feat, ...],
         right: tuple[Feat, ...],
         pairs: PairBatch,
-    ) -> Array:
+    ) -> units.Energy:
         values = [
             term.evaluate(parameters, a, b, pairs)
             for term, a, b in zip(self.terms, left, right, strict=True)

@@ -18,6 +18,7 @@ from typing import Literal
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.cell import MaterializedFrame
 from kups.core.data import Index, Table
 from kups.core.neighborlist.common import real_distance_sq
@@ -103,9 +104,13 @@ class TouchesQueriedKeysMask[D: int]:
 
 @dataclass
 class DistanceCutoffMask:
-    """Drops candidates whose squared real-space distance exceeds ``cutoff²``."""
+    """Drops candidates whose squared real-space distance exceeds ``cutoff²``.
 
-    cutoffs: Table[SystemId, Array]
+    Attributes:
+        cutoffs: Cutoff distance per system.
+    """
+
+    cutoffs: Table[SystemId, units.Length]
 
     def __call__(
         self, batch: CandidateBatch[Literal[2]], ctx: PipelineContext

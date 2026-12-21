@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import jax
 import jax.numpy as jnp
@@ -48,11 +48,18 @@ from kups.application.potential.classical.lennard_jones import (
     make_lennard_jones_tail_correction_from_state,
 )
 from kups.application.potential.filter import POSITIONS_AND_CELL
+from kups.application.utils.data import Scalar
 from kups.application.utils.propagate import make_cycle_function
+from kups.core import units
 from kups.core.capacity import Capacity, FixedCapacity
 from kups.core.data import Buffered, Table, WithCache, WithIndices
 from kups.core.data.buffered import add_buffers, system_view
 from kups.core.data.index import Index, unify_keys_by_cls
+from kups.core.geometry import (
+    PositionsAndCell,
+    PositionsAndCellTree,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import bind, identity_lens, lens
 from kups.core.neighborlist import (
     DenseNearestNeighborList,
@@ -85,6 +92,8 @@ from kups.core.typing import (
     ParticleId,
     SystemId,
 )
+from kups.core.units import catalog as u
+from kups.core.utils.functools import identity
 from kups.core.utils.jax import (
     dataclass,
     enable_unrolled_threefry,
@@ -108,13 +117,13 @@ from kups.potential.classical.ewald import (
     EwaldParameters,
     ewald_short_range_pair,
 )
+from kups.potential.classical.ewald.parameters import SquaredChargePerLength
 from kups.potential.classical.lennard_jones import (
     GlobalTailCorrectedLennardJonesParameters,
     MixingRule,
     lennard_jones_pair,
 )
 from kups.potential.common.fused import FusedPotentialCache, fuse_pair_potentials
-from kups.potential.common.geometry import PositionsAndCell
 from kups.potential.common.graph import PointCloud
 from kups.potential.common.pair import PairEnergy, PairEnergySum
 
@@ -133,8 +142,15 @@ logging.basicConfig(
 class LJConfig(BaseModel):
     """Lennard-Jones potential configuration."""
 
-    cutoff: float
-    parameters: dict[str, tuple[float | None, float | None]]
+    cutoff: Annotated[units.Length, Scalar]
+    parameters: dict[
+        str,
+        tuple[
+            Annotated[units.Length, Scalar] | None,
+            Annotated[units.Energy, Scalar] | None,
+        ],
+    ]
+    """Mapping label -> (sigma, epsilon); a null pair means no interaction."""
     tail_correction: bool
     mixing_rule: MixingRule
 
@@ -155,10 +171,20 @@ class LJConfig(BaseModel):
 
 
 class EwaldConfig(BaseModel):
-    """Ewald summation configuration."""
+    """Ewald summation configuration.
 
-    real_cutoff: float
+    Attributes:
+        real_cutoff: Real-space cutoff.
+        precision: Target Ewald error in e²/Å.
+    """
+
+    real_cutoff: Annotated[units.Length, Scalar]
     precision: float
+
+    @property
+    def epsilon_total(self) -> SquaredChargePerLength:
+        """The target error as a quantity."""
+        return self.precision * u.e**2 / u.angstrom
 
 
 class Config(BaseModel):
@@ -182,6 +208,22 @@ class MCMCStateBase:
     Holds buffered particle/group arrays, motif templates, system
     thermodynamic data, neighbor lists, potential parameters with
     caches, and per-move adaptive step-size schedulers.
+
+    Attributes:
+        particles: Host and adsorbate particles, with free adsorbate slots.
+        groups: Adsorbate molecules, with free slots for insertions.
+        motifs: Adsorbate template atoms used to build inserted molecules.
+        systems: Per-system cell, temperature, energy, and fugacities.
+        neighborlist_params: Capacity hints for the LJ and Ewald neighbor list.
+        lj_parameters: Lennard-Jones parameters with the per-system energy cache.
+        ewald_parameters: Ewald parameters with the per-system energy cache.
+        blocking_spheres_parameters: Blocking-sphere centers and radii.
+        blocking_spheres_neighborlist_params: Capacity hints for the
+            blocking-sphere neighbor list.
+        translation_params: Per-system translation step-width scheduler.
+        rotation_params: Per-system rotation step-width scheduler.
+        reinsertion_params: Per-system reinsertion acceptance tracker.
+        exchange_params: Per-system insertion/deletion acceptance tracker.
     """
 
     particles: Buffered[ParticleId, MCMCParticles]
@@ -196,10 +238,10 @@ class MCMCStateBase:
     ewald_parameters: WithCache[EwaldParameters, EwaldCache[EmptyType, EmptyType]]
     blocking_spheres_parameters: BlockingSpheresParameters
     blocking_spheres_neighborlist_params: UniversalNeighborlistParameters
-    translation_params: Table[SystemId, ParameterSchedulerState]
-    rotation_params: Table[SystemId, ParameterSchedulerState]
-    reinsertion_params: Table[SystemId, ParameterSchedulerState]
-    exchange_params: Table[SystemId, ParameterSchedulerState]
+    translation_params: Table[SystemId, ParameterSchedulerState[units.Length]]
+    rotation_params: Table[SystemId, ParameterSchedulerState[Array]]
+    reinsertion_params: Table[SystemId, ParameterSchedulerState[Array]]
+    exchange_params: Table[SystemId, ParameterSchedulerState[Array]]
 
     @property
     def move_capacity(self) -> Capacity[int]:
@@ -213,7 +255,7 @@ class MCMCStateBase:
         return bind(self, lambda x: x.particles.data).apply(MCMCParticles.guest_only)
 
     def blocking_spheres_neighborlist(
-        self, cutoffs: Table[SystemId, Array]
+        self, cutoffs: Table[SystemId, units.Length]
     ) -> NeighborList[Literal[2]]:
         return DenseNearestNeighborList.new(
             self, lens(lambda x: x.blocking_spheres_neighborlist_params), cutoffs
@@ -233,9 +275,14 @@ class MCMCStateBase:
 
 @dataclass
 class MCMCState(MCMCStateBase):
-    """Rigid-body MCMC state with an initialized persistent pair cache."""
+    """Rigid-body MCMC state with an initialized persistent pair cache.
 
-    cell_tables: FusedPotentialCache[tuple[Index[Label] | Array, ...]]
+    Attributes:
+        cell_tables: Persistent cache of the fused LJ and Ewald short-range pair
+            terms.
+    """
+
+    cell_tables: FusedPotentialCache[tuple[Index[Label] | units.Charge, ...]]
 
 
 @dataclass
@@ -244,6 +291,10 @@ class MCMCStateUpdate:
 
     Calling an instance applies the update conditionally on ``accept``.
     With ``positions_only``, only particle positions are written.
+
+    Attributes:
+        groups: Proposed group rows and the buffer indices they replace.
+        positions_only: Whether the move only changes particle positions.
     """
 
     _particles: WithIndices[ParticleId, Buffered[ParticleId, MCMCParticles]]
@@ -354,8 +405,8 @@ def _is_charged(
     motifs: Table[MotifParticleId, MotifParticles],
 ) -> bool:
     return (
-        jnp.abs(particles.data.charges).sum().item() > 0
-        or jnp.abs(motifs.data.charges).sum().item() > 0
+        units.absolute(particles.data.charges).sum().item() > 0
+        or units.absolute(motifs.data.charges).sum().item() > 0
     )
 
 
@@ -366,20 +417,31 @@ def init_cell_tables(
     lj_parameters: GlobalTailCorrectedLennardJonesParameters,
     ewald_parameters: EwaldParameters,
     dtype: DTypeLike = jnp.float64,
-) -> FusedPotentialCache[tuple[Index[Label] | Array, ...]]:
+) -> FusedPotentialCache[tuple[Index[Label] | units.Charge, ...]]:
     """Initialize the shared pair cache from the simulation's input data."""
+
+    def select_lj(
+        p: tuple[GlobalTailCorrectedLennardJonesParameters, EwaldParameters],
+    ) -> GlobalTailCorrectedLennardJonesParameters:
+        return p[0]
+
+    def select_ewald(
+        p: tuple[GlobalTailCorrectedLennardJonesParameters, EwaldParameters],
+    ) -> EwaldParameters:
+        return p[1]
+
     lj: PairEnergy[
         tuple[GlobalTailCorrectedLennardJonesParameters, EwaldParameters],
         MCMCParticles,
         Index[Label],
-    ] = lennard_jones_pair.with_particles(lambda p: p).with_parameters(lambda p: p[0])
+    ] = lennard_jones_pair.with_particles(identity).with_parameters(select_lj)
     parameters = (lj_parameters, ewald_parameters)
     cloud = PointCloud(particles, systems)
     if _is_charged(particles, motifs):
         return FusedPotentialCache.create(
             lj
-            + ewald_short_range_pair.with_particles(lambda p: p).with_parameters(
-                lambda p: p[1]
+            + ewald_short_range_pair.with_particles(identity).with_parameters(
+                select_ewald
             ),
             parameters,
             cloud,
@@ -474,7 +536,7 @@ def init_state(key: Array, config: Config) -> MCMCState:
     ewald_params = EwaldParameters.make(
         particles,
         system,
-        epsilon_total=config.ewald.precision,
+        epsilon_total=config.ewald.epsilon_total,
         real_cutoff=config.ewald.real_cutoff,
         reciprocal_dtype=config.kernel_dtype,
     )
@@ -483,7 +545,7 @@ def init_state(key: Array, config: Config) -> MCMCState:
     neighborlist_params = UniversalNeighborlistParameters.estimate(
         particles.data.system.counts + num_buffer_particles,
         system,
-        tree_map(jnp.maximum, lj_params.cutoff, ewald_params.cutoff),
+        tree_map(units.maximum, lj_params.cutoff, ewald_params.cutoff),
     )
     if blocking_spheres.radii.shape[0] > 0:
         # Systems without spheres have no radius to size from, so use the batch-wide max.
@@ -496,7 +558,7 @@ def init_state(key: Array, config: Config) -> MCMCState:
     else:
         blocking_nlist = UniversalNeighborlistParameters(0, 0, 0, 0)
     logging.info(f"Estimated neighbor list parameters: {neighborlist_params}")
-    min_half_box = float(system.data.cell.perpendicular_lengths.min() / 2)
+    min_half_box = units.min(system.data.cell.perpendicular_lengths) / 2
     cell_tables = init_cell_tables(
         particles, motifs, system, lj_params, ewald_params, config.kernel_dtype
     )
@@ -511,24 +573,40 @@ def init_state(key: Array, config: Config) -> MCMCState:
             lj_params,
             KahanSummand.init(
                 PotentialOut(
-                    Table.arange(jnp.zeros(n_sys), label=SystemId), EMPTY, EMPTY
+                    Table.arange(units.zeros(n_sys, u.eV), label=SystemId),
+                    EMPTY,
+                    EMPTY,
                 )
             ),
         ),
         ewald_parameters=WithCache(ewald_params, EwaldCache.make(n_sys, n_kvecs)),
         blocking_spheres_parameters=blocking_spheres,
         translation_params=Table.arange(
-            ParameterSchedulerState.create(n_sys, upper_bound=min_half_box),
+            ParameterSchedulerState.create(
+                n_sys,
+                initial_value=0.1 * u.angstrom,
+                lower_bound=0.0 * u.angstrom,
+                upper_bound=min_half_box,
+            ),
             label=SystemId,
         ),
         rotation_params=Table.arange(
-            ParameterSchedulerState.create(n_sys), label=SystemId
+            ParameterSchedulerState.create(
+                n_sys, initial_value=jnp.array(0.1), lower_bound=jnp.array(0.0)
+            ),
+            label=SystemId,
         ),
         reinsertion_params=Table.arange(
-            ParameterSchedulerState.create(n_sys), label=SystemId
+            ParameterSchedulerState.create(
+                n_sys, initial_value=jnp.array(0.1), lower_bound=jnp.array(0.0)
+            ),
+            label=SystemId,
         ),
         exchange_params=Table.arange(
-            ParameterSchedulerState.create(n_sys), label=SystemId
+            ParameterSchedulerState.create(
+                n_sys, initial_value=jnp.array(0.1), lower_bound=jnp.array(0.0)
+            ),
+            label=SystemId,
         ),
         cell_tables=cell_tables,
     )
@@ -544,7 +622,7 @@ def make_guest_stress(
     # ``(U_tail / V) * I`` to the configurational stress on top of the
     # closed-form ``p_tail`` added below, double-counting it.
     potentials: list[
-        Potential[MCMCState, PositionsAndCell, EmptyType, Patch[MCMCState]]
+        Potential[MCMCState, PositionsAndCell[units.Force], EmptyType, Patch[MCMCState]]
     ] = [
         make_lennard_jones_from_state(state_lens, gradient=POSITIONS_AND_CELL),
     ]
@@ -562,18 +640,14 @@ def make_guest_stress(
         lens(
             lambda x: PotentialOut(
                 x.systems.map_data(lambda s: s.potential_energy.value),
-                PositionsAndCell(
+                PositionsAndCellTree(
                     x.particles.set_data(x.particles.data.position_gradients),
                     x.systems.set_data(x.systems.data.cell_gradients),
                 ),
                 EMPTY,
             )
         ),
-        lambda x: PotentialOut(
-            x.systems.index,  # type: ignore
-            PositionsAndCell(x.particles.data.system, x.systems.index),  # type: ignore[arg-type]
-            EMPTY,
-        ),
+        position_and_cell_idx_view,
     )
     propagator = PotentialAsPropagator(potential)
 
@@ -603,7 +677,8 @@ def make_guest_stress(
 
 
 def run(config: Config) -> MCMCState:
-    seed = config.run.seed or time.time_ns()
+    """Run a rigid-body GCMC simulation from ``config`` and return the final state."""
+    seed = time.time_ns() if config.run.seed is None else config.run.seed
     chain = key_chain(jax.random.key(seed))
     state = init_state(next(chain), config)
     init_prop, propagator = make_propagator(state, config.run)
@@ -615,9 +690,10 @@ def run(config: Config) -> MCMCState:
 
 
 def main() -> None:
+    """Run the simulation configured on the command line and print its analysis."""
     cli = NanoArgs(Config)
     config = cli.parse()
-    rich.print(config)
+    rich.print(config.model_dump())
     run(config)
     rich.print(analyze_mcmc_file(config.run.out_file))
 

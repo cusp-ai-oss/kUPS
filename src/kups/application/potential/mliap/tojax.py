@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, Protocol, cast, overload
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
+from kups.core.geometry import Geometry, PositionsAndCell
 from kups.core.lens import Lens, const_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
@@ -28,7 +30,6 @@ from kups.core.neighborlist import (
 from kups.core.patch import Patch
 from kups.core.potential import EMPTY_LENS, EmptyType, Potential
 from kups.core.typing import HasCell, IsState
-from kups.potential.common.geometry import Geometry, PositionsAndCell
 from kups.potential.common.graph import GRAPH_GEOMETRY
 from kups.potential.mliap.tojax import (
     IsTojaxedParticles,
@@ -67,9 +68,9 @@ def make_tojaxed_from_state[State, Focus: IsTojaxedState](
     state: Lens[State, Focus],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Focus] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -87,16 +88,16 @@ def make_tojaxed_from_state[State, Focus: IsTojaxedGraphState](
     state: Lens[State, Focus],
     *,
     parameters: TojaxedMliap,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Focus] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
-def make_tojaxed_from_state(
-    state: Any,
+def make_tojaxed_from_state[State](
+    state: Lens[State, IsTojaxedGraphState],
     *,
     parameters: TojaxedMliap | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Any] = AdaptiveNeighborList.from_state,
 ) -> Any:
     """Create a jaxified potential from a typed state.
@@ -109,20 +110,22 @@ def make_tojaxed_from_state(
         gradient: Relaxation filter ``Lens[Geometry, PositionsAndCell]`` selecting the
             optimizer DOFs. ``None`` computes no gradients (the default). Composed with
             ``GRAPH_GEOMETRY`` into the potential's gradient lens.
+        neighborlist_factory: Builds the neighbor list from the sub-state and cutoff.
 
     Returns:
         Configured jaxified [Potential][kups.core.potential.Potential].
     """
     gradient_lens = cast(
-        "Lens[Any, PositionsAndCell | EmptyType]",
+        "Lens[Any, PositionsAndCell[units.Length] | EmptyType]",
         EMPTY_LENS if gradient is None else GRAPH_GEOMETRY.nest(gradient),
     )
     if parameters is not None:
         model_view = const_lens(parameters)
     else:
-        model_view = state.focus(lambda x: x.jaxified_model)
+        model_state = cast(Lens[State, IsTojaxedState], state)
+        model_view = model_state.focus(lambda x: x.jaxified_model)
 
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
+    def neighborlist_view(s: State) -> NeighborList[Literal[2]]:
         return neighborlist_factory(state(s), model_view(s).cutoff)
 
     return make_tojaxed_potential(

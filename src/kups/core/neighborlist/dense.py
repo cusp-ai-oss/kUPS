@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, Protocol, overload
 
-from jax import Array
-
+from kups.core import units
 from kups.core.capacity import Capacity, LensCapacity
 from kups.core.data import Index, Table, subselect
 from kups.core.lens import Lens, lens
@@ -21,6 +20,7 @@ from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.neighborlist.types import (
     CandidateBatch,
+    FractionalPoints,
     IsNeighborListState,
     NeighborListPoints,
     NeighborListSystems,
@@ -42,8 +42,8 @@ class IsDenseNeighborlistParams(Protocol):
 
 
 def _dense_subselect(
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
     max_num_candidates: Capacity[int],
 ) -> Candidates:
@@ -64,9 +64,16 @@ def _dense_subselect(
 
 @dataclass
 class DenseSelector:
-    """Selector for the per-system dense ``O(N²/K²)`` algorithm."""
+    """Selector for the per-system dense ``O(N²/K²)`` algorithm.
 
-    cutoffs: Table[SystemId, Array]
+    Attributes:
+        cutoffs: Cutoff distance per system.
+        max_candidates: Buffer size for same-system candidate pairs.
+        max_image_candidates: Buffer size for candidate pairs after replication
+            over periodic images.
+    """
+
+    cutoffs: Table[SystemId, units.Length]
     max_candidates: Capacity[int]
     max_image_candidates: Capacity[int]
 
@@ -122,14 +129,14 @@ class DenseNearestNeighborList:
     avg_candidates: Capacity[int]
     avg_edges: Capacity[int]
     avg_image_candidates: Capacity[int]
-    cutoffs: Table[SystemId, Array]
+    cutoffs: Table[SystemId, units.Length]
 
     @classmethod
     def new[S](
         cls,
         state: S,
         lens: Lens[S, IsDenseNeighborlistParams],
-        cutoffs: Table[SystemId, Array],
+        cutoffs: Table[SystemId, units.Length],
     ) -> DenseNearestNeighborList:
         params = lens.get(state)
         return DenseNearestNeighborList(
@@ -148,7 +155,7 @@ class DenseNearestNeighborList:
     def from_state(
         cls,
         state: IsNeighborListState[IsDenseNeighborlistParams],
-        cutoffs: Table[SystemId, Array],
+        cutoffs: Table[SystemId, units.Length],
     ) -> DenseNearestNeighborList:
         return cls.new(state, lens(lambda s: s.neighborlist_params), cutoffs)
 

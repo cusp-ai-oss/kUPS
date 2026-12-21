@@ -17,7 +17,9 @@ Example:
     from kups.potential.mliap.torch.interface import TorchMliap
 
     # A backend provides a Module with the universal forward contract:
-    model = TorchMliap.from_module(my_module, cutoff=6.0, compute_cell_gradients=True)
+    model = TorchMliap.from_module(
+        my_module, cutoff=6.0 * u.angstrom, compute_cell_gradients=True
+    )
 
     # Wire into a kUPS Potential:
     potential = make_torch_mliap_from_state(state_lens, gradient=POSITIONS_AND_CELL)
@@ -30,14 +32,20 @@ Requires the ``torch_dev`` dependency group: ``uv sync --group torch_dev``.
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, TypedDict, overload
+from typing import Any, Literal, Protocol, TypedDict, overload, override
 
 import jax.numpy as jnp
 import torch  # pyright: ignore[reportMissingImports]
 from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell
 from kups.core.data import Table
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    PositionsAndCellTree,
+)
 from kups.core.lens import Lens, View, bind
 from kups.core.neighborlist import (
     NeighborList,
@@ -51,11 +59,11 @@ from kups.core.typing import (
     ParticleId,
     SystemId,
 )
+from kups.core.units import catalog as u
 from kups.core.utils.functools import constant
 from kups.core.utils.jax import dataclass, field
 from kups.core.utils.kahan import KahanSummand
 from kups.core.utils.torch import TorchModuleWrapper
-from kups.potential.common.geometry import Geometry, PositionsAndCell
 from kups.potential.common.graph import (
     GRAPH_GEOMETRY,
     GraphPotentialInput,
@@ -77,12 +85,12 @@ __all__ = [
 
 
 def lattice_gradient_from_virial(
-    forces: "torch.Tensor",
-    positions: "torch.Tensor",
-    batch: "torch.Tensor",
-    cell: "torch.Tensor",
-    virial: "torch.Tensor",
-) -> "torch.Tensor":
+    forces: torch.Tensor,
+    positions: torch.Tensor,
+    batch: torch.Tensor,
+    cell: torch.Tensor,
+    virial: torch.Tensor,
+) -> torch.Tensor:
     """Recover ``∂E/∂h`` from a symmetric-strain virial.
 
     Many torch MLFF backends (MACE, UMA, …) return a virial or stress quantity
@@ -152,8 +160,9 @@ class AtomGraphInput(TypedDict):
     """Universal input schema shared by all torch MLFF backends.
 
     Mirrors the JAX [AtomGraphInput][kups.potential.mliap.tojax.AtomGraphInput].
-    Shapes use ``N`` atoms, ``B`` systems, and ``E`` edges (each padded by one
-    extra atom/system to work around backends that cannot handle empty graphs).
+    Shapes use ``N`` atoms, ``B`` systems, and ``E`` edges. A backend module
+    receives only occupied systems, their atoms and the edges between them.
+    Positions and cells are magnitudes in Å.
     """
 
     pos: Array  # (N, 3)
@@ -172,9 +181,9 @@ class TorchMliapForward(Protocol):
 
     The module must accept an ``AtomGraphInput`` dict and return a dict with:
 
-    - ``"energy"``: ``(B,)`` per-system total energies.
-    - ``"position_gradients"``: ``(N, 3)`` :math:`\\partial E / \\partial r`.
-    - ``"cell_gradients"``: ``(B, 3, 3)`` :math:`\\partial E / \\partial h`,
+    - ``"energy"``: ``(B,)`` per-system total energies in eV.
+    - ``"position_gradients"``: ``(N, 3)`` :math:`\\partial E / \\partial r` in eV/Å.
+    - ``"cell_gradients"``: ``(B, 3, 3)`` :math:`\\partial E / \\partial h` in eV/Å,
       required only when ``compute_cell_gradients=True``.
 
     Outputs are gradients (not forces); adapters around models that natively
@@ -190,40 +199,96 @@ class IsTorchMliapParticles(NeighborListPoints, HasAtomicNumbers, Protocol):
     ...
 
 
+class _OccupiedGraph(torch.nn.Module):
+    """Evaluates a backend module on the occupied part of an ``AtomGraphInput``.
+
+    An atom whose system index is out of range is padding. Padding atoms, edges
+    that touch one, unused edge-buffer entries and systems without atoms do not
+    reach the module, and their outputs are zero. Without any atom the module
+    is not called. Outputs have the device and dtype of ``pos``.
+    """
+
+    def __init__(self, module: torch.nn.Module, compute_cell_gradients: bool) -> None:
+        super().__init__()
+        self.module = module
+        self.compute_cell_gradients = compute_cell_gradients
+
+    @override
+    # pyrefly: ignore[bad-override]  # nn.Module is untyped without the optional torch
+    def forward(self, input: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        pos, batch, edge_index = input["pos"], input["batch"], input["edge_index"]
+        n_sys = input["cell"].shape[0]
+        atom = batch < n_sys
+        system = torch.bincount(batch[atom], minlength=n_sys) > 0
+        result = {
+            "energy": pos.new_zeros(n_sys),
+            "position_gradients": torch.zeros_like(pos),
+        }
+        if self.compute_cell_gradients:
+            result["cell_gradients"] = pos.new_zeros(n_sys, 3, 3)
+        if not system.any():
+            return result
+
+        # Unused edge-buffer entries point one past the last atom.
+        edge = torch.cat([atom, atom.new_zeros(1)])[edge_index].all(dim=0)
+        new_atom = torch.cumsum(atom, 0) - 1
+        new_system = torch.cumsum(system, 0) - 1
+        out = self.module(
+            {
+                "pos": pos[atom],
+                "atomic_numbers": input["atomic_numbers"][atom],
+                "cell": input["cell"][system],
+                "pbc": input["pbc"][system],
+                "edge_index": new_atom[edge_index[:, edge]].to(edge_index.dtype),
+                "cell_offsets": input["cell_offsets"][edge],
+                "batch": new_system[batch[atom]].to(batch.dtype),
+                "charge": input["charge"][system],
+                "spin": input["spin"][system],
+            }
+        )
+        result["energy"][system] = out["energy"].to(pos)
+        result["position_gradients"][atom] = out["position_gradients"].to(pos)
+        if self.compute_cell_gradients:
+            result["cell_gradients"][system] = out["cell_gradients"].to(pos)
+        return result
+
+
 @dataclass
 class TorchMliap:
     """Container for a torch MLFF wired into JAX.
 
     Attributes:
-        cutoff: Per-system cutoff radius [Å].
+        cutoff: Per-system cutoff radius.
         wrapper: ``TorchModuleWrapper`` over the MLFF module.
         compute_cell_gradients: Whether the module returns ``"cell_gradients"``.
     """
 
-    cutoff: Table[SystemId, Array]
+    cutoff: Table[SystemId, units.Length]
     wrapper: TorchModuleWrapper = field(static=True)
     compute_cell_gradients: bool = field(static=True, default=False)
 
     @staticmethod
     def from_module(
         module: torch.nn.Module,
-        cutoff: float,
+        cutoff: units.Length,
         compute_cell_gradients: bool = False,
-    ) -> "TorchMliap":
+    ) -> TorchMliap:
         """Wrap a torch.nn.Module that returns energy and gradients.
 
         Args:
             module: torch ``nn.Module`` satisfying ``TorchMliapForward``.
-            cutoff: Interaction cutoff radius [Å].
+            cutoff: Interaction cutoff radius.
             compute_cell_gradients: Whether the module returns
                 ``"cell_gradients"`` for stress computation.
 
         Returns:
             Configured ``TorchMliap`` ready for use with the kUPS interface.
         """
-        wrapper = TorchModuleWrapper(module, requires_grad=True)
+        wrapper = TorchModuleWrapper(
+            _OccupiedGraph(module, compute_cell_gradients), requires_grad=True
+        )
         return TorchMliap(
-            cutoff=Table((SystemId(0),), jnp.array([cutoff], float)),
+            cutoff=Table((SystemId(0),), units.stack([cutoff])),
             wrapper=wrapper,
             compute_cell_gradients=compute_cell_gradients,
         )
@@ -239,27 +304,24 @@ type TorchMliapInput[
 ] = GraphPotentialInput[TorchMliap, P, S, Literal[2]]
 
 
-def _prepare_torch_inputs(graph: Any) -> AtomGraphInput:
+def _prepare_torch_inputs(graph: Any) -> AtomGraphInput:  # noqa: ANN401
     """Convert a sorted kUPS graph to ``AtomGraphInput``.
 
-    Unlike the JAX-exported [tojax][kups.potential.mliap.tojax] path — which
-    pads to keep symbolic shapes stable across calls — the torch bridge
-    operates on the raw real-system data. Torch handles dynamic shapes
-    natively (no XLA-style recompilation per shape), and several backends
-    (notably UMA's ``merge_mole`` mode) reject any padding-introduced phantom
-    system because it changes the per-batch composition.
+    Padding atoms, unused edge entries and empty systems pass through with
+    their out-of-range indices; ``TorchMliap`` drops them on the torch side,
+    where shapes may change between calls.
 
     Args:
         graph: ``HyperGraph`` already sorted by system.
 
     Returns:
-        Prepared inputs in the universal schema (no padding).
+        Prepared inputs in the universal schema.
     """
     n_sys = graph.systems.data.cell.vectors.shape[0]
-    positions = graph.particles.data.positions
+    positions = graph.particles.data.positions.to(u.angstrom)
     atomic_numbers = graph.particles.data.atomic_numbers
     batch = graph.particles.data.system.raw_indices
-    cell = graph.systems.data.cell.vectors
+    cell = graph.systems.data.cell.vectors.to(u.angstrom)
     pbc = jnp.broadcast_to(
         jnp.asarray(graph.systems.data.cell.periodic, dtype=bool), (n_sys, 3)
     )
@@ -278,7 +340,7 @@ def _prepare_torch_inputs(graph: Any) -> AtomGraphInput:
     )
 
 
-def _project_grad_onto_frame[C: Cell[Any]](cell: C, cell_grad: Array) -> C:
+def _project_grad_onto_frame[C: Cell[Any]](cell: C, cell_grad: units.Force) -> C:
     """Express a raw ``∂E/∂h`` matrix in ``cell``'s frame parameter space.
 
     Delegates to [`Frame.parameter_gradient`][kups.core.cell.Frame.parameter_gradient],
@@ -295,12 +357,13 @@ def torch_mliap_model_fn[
     S: HasCell[AnyPeriodicity],
 ](
     inp: TorchMliapInput[P, S],
-) -> WithPatch[PotentialOut[PositionsAndCell, EmptyType], IdPatch[Any]]:
+) -> WithPatch[PotentialOut[PositionsAndCell[units.Force], EmptyType], IdPatch[Any]]:
     """Run a ``TorchMliap`` on a graph input and package the result.
 
     Always packages ``"cell_gradients"`` into a ``PositionsAndCell`` gradients
     structure (the module must produce them); downstream consumers that only
-    need forces let XLA prune the unused cell-gradient ops.
+    need forces let XLA prune the unused cell-gradient ops. The positions
+    carry ``∂E/∂r`` and the cell frame ``∂E/∂h`` in its parameters.
 
     Args:
         inp: Graph potential input bundling the model and graph.
@@ -332,20 +395,23 @@ def torch_mliap_model_fn[
     # about precision and downstream ``lax.scan``/optax pipelines see
     # consistent types.
     out_dtype = input_dict["pos"].dtype
-    energy = result["energy"].astype(out_dtype)
-    pos_grad = result["position_gradients"][unsort_order].astype(out_dtype)
+    # The model returns plain magnitudes in eV and Angstrom, labelled here.
+    energy = result["energy"].astype(out_dtype) * u.eV
+    pos_grad = result["position_gradients"][unsort_order].astype(out_dtype) * (
+        u.eV / u.angstrom
+    )
     # Zero padded-particle force rows: their system index is the OOB sentinel,
     # which the downstream ``cell[system]`` gather (e.g. in the filter pullback)
     # silently clamps to a real system, contaminating its virial.
     valid = inp.graph.particles.data.system.valid_mask
-    pos_grad = jnp.where(valid[:, None], pos_grad, 0.0)
+    pos_grad = units.where(valid[:, None], pos_grad, units.zeros_like(pos_grad))
     energy_table = Table.arange(energy, label=SystemId)
 
-    cell_grad = result["cell_gradients"].astype(out_dtype)
+    cell_grad = result["cell_gradients"].astype(out_dtype) * (u.eV / u.angstrom)
     # Project the raw ∂E/∂h onto the input frame's parameter space,
     # preserving its type for downstream stress/relaxation consumers.
     new_cell = _project_grad_onto_frame(inp.graph.systems.data.cell, cell_grad)
-    gradients = PositionsAndCell(
+    gradients = PositionsAndCellTree(
         positions=Table(inp.graph.particles.keys, pos_grad),
         cell=Table(inp.graph.systems.keys, new_cell),
     )
@@ -366,11 +432,13 @@ def make_torch_mliap_potential[
     systems_view: View[State, Table[SystemId, S]],
     neighborlist_view: View[State, NNList],
     model: View[State, TorchMliap] | TorchMliap,
-    patch_idx_view: View[State, PotentialOut[PositionsAndCell, EmptyType]]
+    patch_idx_view: View[State, PotentialOut[PositionsAndCell[units.Force], EmptyType]]
     | None = None,
-    out_cache_lens: Lens[State, KahanSummand[PotentialOut[PositionsAndCell, EmptyType]]]
+    out_cache_lens: Lens[
+        State, KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]]
+    ]
     | None = None,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[State]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[State]]: ...
 
 
 @overload
@@ -384,13 +452,15 @@ def make_torch_mliap_potential[
     systems_view: View[State, Table[SystemId, S]],
     neighborlist_view: View[State, NNList],
     model: View[State, TorchMliap] | TorchMliap,
-    patch_idx_view: View[State, PotentialOut[PositionsAndCell, EmptyType]]
+    patch_idx_view: View[State, PotentialOut[PositionsAndCell[units.Force], EmptyType]]
     | None = None,
-    out_cache_lens: Lens[State, KahanSummand[PotentialOut[PositionsAndCell, EmptyType]]]
+    out_cache_lens: Lens[
+        State, KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]]
+    ]
     | None = None,
     *,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[State]]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[State]]: ...
 
 
 def make_torch_mliap_potential(
@@ -400,7 +470,7 @@ def make_torch_mliap_potential(
     model: Any,
     patch_idx_view: Any | None = None,
     out_cache_lens: Any | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
 ) -> Any:
     """Create a kUPS ``Potential`` from a ``TorchMliap``.
 
@@ -432,7 +502,9 @@ def make_torch_mliap_potential(
 
         def model_fn[P: IsTorchMliapParticles, S: HasCell[AnyPeriodicity]](
             inp: TorchMliapInput[P, S],
-        ) -> WithPatch[PotentialOut[PositionsAndCell, EmptyType], IdPatch[Any]]:
+        ) -> WithPatch[
+            PotentialOut[PositionsAndCell[units.Force], EmptyType], IdPatch[Any]
+        ]:
             result = torch_mliap_model_fn(inp)
             data = result.data
             geometry = GRAPH_GEOMETRY.get(inp)

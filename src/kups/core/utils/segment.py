@@ -12,7 +12,7 @@ exact adjoint.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, cast
+from typing import Any, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +23,9 @@ from jax.extend.core import Primitive
 from jax.extend.mlir.dialects import stablehlo
 from jax.interpreters import ad, batching, mlir, xla
 from jax.typing import ArrayLike, DTypeLike
+
+from kups.core import units
+from kups.core.units import E_A, E_K, E_KG, E_M, E_S
 
 type Zero = ad.Zero
 type Undefined = ad.UndefinedPrimal
@@ -60,11 +63,16 @@ def _tensor(shape: tuple[int, ...], element: Any) -> Any:
     return mlir.ir.RankedTensorType.get(list(shape), element)
 
 
+def _widen(ids: Array, bound: int) -> Array:
+    """Cast `ids` to int32 when their dtype cannot hold `bound`."""
+    return ids.astype(jnp.int32) if jnp.iinfo(ids.dtype).max < bound else ids
+
+
 def _gather(data: Array, segment_ids: Array) -> Array:
     """Gather rows of `data`, ids outside ``[0, len(data))`` picking up zero.
 
-    Uses the scatter's own out-of-range rule, so negative ids fill rather than
-    index from the end as ``jnp.take`` would.
+    Out-of-range ids, negative ones included (unlike ``jnp.take``), read an
+    appended zero row, so the gathered rows need no mask.
 
     Args:
         data: Rows to gather from, shape ``(num_segments, *feature_dims)``.
@@ -73,20 +81,20 @@ def _gather(data: Array, segment_ids: Array) -> Array:
     Returns:
         Gathered rows of shape ``(*segment_ids.shape, *feature_dims)``.
     """
-    features = data.shape[1:]
-    if data.shape[0] == 0:
+    num_rows, features = data.shape[0], data.shape[1:]
+    if num_rows == 0:
         return jnp.zeros((*segment_ids.shape, *features), data.dtype)
+    ids = _widen(segment_ids.reshape(-1, 1), num_rows)
     rows = jax.lax.gather(
-        data,
-        segment_ids.reshape(-1, 1),
+        jnp.concatenate([data, jnp.zeros_like(data[:1])]),
+        jnp.where((ids >= 0) & (ids < num_rows), ids, num_rows),
         jax.lax.GatherDimensionNumbers(
             offset_dims=tuple(range(1, 1 + len(features))),
             collapsed_slice_dims=(0,),
             start_index_map=(0,),
         ),
         slice_sizes=(1, *features),
-        mode=jax.lax.GatherScatterMode.FILL_OR_DROP,
-        fill_value=0,
+        mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
     )
     return rows.reshape(*segment_ids.shape, *features)
 
@@ -134,8 +142,7 @@ def _clip_ids(segment_ids: Array, num_segments: int) -> Array:
     """
     if num_segments == 0:
         return segment_ids
-    if jnp.iinfo(segment_ids.dtype).max < num_segments:
-        segment_ids = segment_ids.astype(jnp.int32)
+    segment_ids = _widen(segment_ids, num_segments)
     # Bounds in the ids' own dtype, which a Python int would widen under x64.
     limits = np.array([0, num_segments - 1], segment_ids.dtype)
     return jnp.clip(segment_ids, limits[0], limits[1])
@@ -207,8 +214,7 @@ def _flatten_batch(
         if data_dim is None
         else jnp.moveaxis(data, data_dim, 0)
     )
-    if jnp.iinfo(ids.dtype).max < size * rows:
-        ids = ids.astype(jnp.int32)
+    ids = _widen(ids, size * rows)
     offset = jnp.arange(size, dtype=ids.dtype)[:, None] * rows
     valid = (ids >= 0) & (ids < rows)
     flat_ids = jnp.where(valid, ids + offset, size * rows).reshape(-1)
@@ -457,61 +463,26 @@ ad.primitive_transposes[segment_take_p] = _segment_take_transpose
 batching.primitive_batchers[segment_take_p] = _segment_take_batcher
 
 
-def segment_sum(
+def _segment_sum(
     data: Array,
     segment_ids: Array,
     num_segments: int,
     *,
     mode: Mode | str | None = None,
 ) -> Array:
-    """Sum into bins, using a native reduction for one bin and wider scatters otherwise.
-
-    Drop-in replacement for ``jax.ops.segment_sum``: the same value in exact
-    arithmetic and the same `mode` for segment ids outside ``[0, num_segments)``,
-    dropped by default, negatives included.
-    A single segment uses a masked ``jnp.sum`` with native accumulation precision
-    and retains `data`'s dtype; float32 is not promoted to float64. Otherwise,
-    the scatter accumulates one float wider than `data` and converts back once,
-    f32 in f64 and f16 or bf16 in f32, so a bin taking ``k`` contributions rounds
-    once rather than ``k`` times. With multiple segments, integer data and empty
-    inputs use the plain scatter. `segment_ids` may additionally
-    cover several leading axes of `data` rather than only the first, which
-    ``jax.ops.segment_sum`` rejects.
-
-    Linear in `data` and non-differentiable in the integral `segment_ids`, so it
-    transforms under ``jit``, ``vmap`` over either argument, forward mode,
-    reverse mode, and repeated differentiation. The reverse pass is
-    [segment_take][kups.core.utils.segment.segment_take] under the same `mode`,
-    its exact adjoint.
+    """Magnitude kernel for [segment_sum][kups.core.utils.segment.segment_sum].
 
     Args:
         data: Contributions of shape ``(*segment_ids.shape, *feature_dims)``.
-        segment_ids: Bin index per contribution, of any shape that is a prefix of
-            `data`'s.
+        segment_ids: Bin index per contribution.
         num_segments: Number of output bins.
-        mode: How to treat ids outside ``[0, num_segments)``, as a
-            ``jax.lax.GatherScatterMode`` or as one of the strings ``"drop"``,
-            ``"fill"`` or ``"clip"``. The default ``None`` drops them so they
-            contribute nothing, negatives included; ``"clip"`` instead clamps each
-            id into range, piling negatives into bin ``0`` and ids at or above
-            `num_segments` into the last bin, which is far slower than dropping
-            when many ids are out of range because those two bins then take every
-            such update. ``"promise_in_bounds"`` and ``"one_hot"`` are rejected.
+        mode: How to treat ids outside ``[0, num_segments)``.
 
     Returns:
-        Bin sums of shape ``(num_segments, *feature_dims)`` with `data`'s dtype,
-        `feature_dims` being the axes of `data` that `segment_ids` does not cover.
+        Summed bins of shape ``(num_segments, *feature_dims)``.
 
     Raises:
-        ValueError: If `data` is scalar, `segment_ids` is scalar, not integral, or
-            its shape is not a prefix of `data`'s, or `mode` is unknown or
-            unsupported.
-
-    Example:
-        ```python
-        # Per-atom sums of float32 edge messages, accumulated in float64.
-        per_atom = segment_sum(messages, edges.indices.raw_indices[:, 0], n_atoms)
-        ```
+        ValueError: If the inputs are scalar or the ids are not integral.
     """
     if data.ndim == 0:
         raise ValueError(f"data must be at least 1-D, got shape {data.shape}.")
@@ -541,6 +512,64 @@ def segment_sum(
     return segment_sum_p.bind(data, segment_ids, num_segments=num_segments)
 
 
+@overload
+def segment_sum(
+    data: units.Quantity[E_M, E_KG, E_S, E_A, E_K],
+    segment_ids: Array,
+    num_segments: int,
+    *,
+    mode: Mode | str | None = None,
+) -> units.Quantity[E_M, E_KG, E_S, E_A, E_K]: ...
+@overload
+def segment_sum(
+    data: Array,
+    segment_ids: Array,
+    num_segments: int,
+    *,
+    mode: Mode | str | None = None,
+) -> Array: ...
+def segment_sum(
+    data: units.Quantity[E_M, E_KG, E_S, E_A, E_K] | Array,
+    segment_ids: Array,
+    num_segments: int,
+    *,
+    mode: Mode | str | None = None,
+) -> units.Quantity[E_M, E_KG, E_S, E_A, E_K] | Array:
+    """Sum into bins, using a native reduction for one bin and wider scatters otherwise.
+
+    A quantity keeps its dimension: the bins hold sums of `data`'s own unit.
+
+    Drop-in replacement for ``jax.ops.segment_sum`` with the same value in exact
+    arithmetic. A single segment uses a masked ``jnp.sum`` in `data`'s dtype.
+    Otherwise floating data accumulates one float wider (f32 in f64, f16 and
+    bf16 in f32) and converts back once, so each bin rounds once rather than
+    once per contribution; integer and empty data use the plain scatter.
+    `segment_ids` may cover several leading axes of `data`. Differentiable in
+    `data` to any order, with
+    [segment_take][kups.core.utils.segment.segment_take] as its exact adjoint.
+
+    Args:
+        data: Contributions of shape ``(*segment_ids.shape, *feature_dims)``.
+        segment_ids: Integral bin index per contribution, of any shape that is a
+            prefix of `data`'s.
+        num_segments: Number of output bins.
+        mode: How to treat ids outside ``[0, num_segments)``: a
+            ``jax.lax.GatherScatterMode`` or ``"drop"``, ``"fill"`` or ``"clip"``.
+            ``None`` drops them; ``"clip"`` clamps them into the first or last
+            bin, which is slow when many ids are out of range.
+            ``"promise_in_bounds"`` and ``"one_hot"`` are rejected.
+
+    Returns:
+        Bin sums of shape ``(num_segments, *feature_dims)`` with `data`'s dtype.
+
+    Raises:
+        ValueError: If `data` is scalar, `segment_ids` is scalar, not integral, or
+            its shape is not a prefix of `data`'s, or `mode` is unknown or
+            unsupported.
+    """
+    return units.apply(_segment_sum, data, segment_ids, num_segments, mode=mode)
+
+
 @partial(jax.jit, static_argnames=("length",))
 def bincount(x: Array, *, length: int) -> Array:
     """Count flattened integer indices into a fixed number of bins.
@@ -552,61 +581,27 @@ def bincount(x: Array, *, length: int) -> Array:
     return segment_sum(jnp.ones(x.size, dtype=int), jnp.maximum(x.ravel(), 0), length)
 
 
-def segment_take(
+def _segment_take(
     data: Array,
     segment_ids: Array,
     *,
     mode: Mode | str | None = None,
     fill_value: ArrayLike | None = None,
 ) -> Array:
-    """Gather rows of `data` by segment id, summing the cotangents stably.
-
-    The forward pass moves rows and is exact; the accuracy is in the reverse
-    pass, which sums the cotangents landing in each row through
-    [segment_sum][kups.core.utils.segment.segment_sum] rather than the serial
-    ``jnp.zeros(...).at[segment_ids].add(...)`` that differentiating
-    ``data[segment_ids]`` gives. The two are exact adjoints under the same `mode`
-    and a zero `fill_value`, so ``(segment_take(data, ids) * cotangent).sum()``
-    equals
-    ``(data * segment_sum(cotangent, ids, len(data))).sum()``, and each is the
-    other's transpose, so differentiating either repeatedly keeps using the wide
-    accumulator instead of falling back to the plain scatter.
+    """Magnitude kernel for [segment_take][kups.core.utils.segment.segment_take].
 
     Args:
         data: Rows to gather from, shape ``(num_segments, *feature_dims)``.
-        segment_ids: Row index per output, of any shape.
-        mode: How to treat ids outside ``[0, num_segments)``, spelled as for
-            [segment_sum][kups.core.utils.segment.segment_sum]. A negative id is
-            out of range here rather than an index from the end as in
-            ``jnp.take``. The default ``None`` gives every out-of-range output
-            `fill_value`, so it fills exactly the ids the sum drops; ``"clip"``
-            clamps them to the first or last row instead. An empty `data` has no
-            row to clamp to, so ``"clip"`` gives every output zero there.
-        fill_value: Value the out-of-range outputs take under the default `mode`,
-            zero so the gather stays the sum's exact adjoint. Unlike ``jnp.take``
-            a `fill_value` of ``None`` means zero rather than NaN. A nonzero fill
-            is an additive constant, so the gather becomes affine rather than
-            linear: forward and reverse mode stay correct and ignore it, but
-            ``jax.linear_transpose`` then transposes only the linear part, as
-            ``jnp.take`` does. Clamping leaves nothing out of range, so
-            ``mode="clip"`` ignores the fill as ``jnp.take`` does, except that one
-            already known to be nonzero at trace time is rejected rather than
-            silently dropped.
+        segment_ids: Row index per output.
+        mode: How to treat ids outside ``[0, len(data))``.
+        fill_value: Value the out-of-range outputs take.
 
     Returns:
-        Gathered rows of shape ``(*segment_ids.shape, *feature_dims)`` with
-        `data`'s dtype.
+        Gathered rows of shape ``(*segment_ids.shape, *feature_dims)``.
 
     Raises:
-        ValueError: If `data` or `segment_ids` is scalar, `mode` is unknown or
-            unsupported, or `fill_value` is known at trace time to be nonzero
-            under ``mode="clip"``.
-
-    Example:
-        ```python
-        # Per-edge copies of atom features, whose gradient scatters back stably.
-        edge_emb = segment_take(node_emb, edges.indices.raw_indices[:, 0])
-        ```
+        ValueError: If the inputs are scalar, `mode` is unsupported, or a nonzero
+            `fill_value` meets ``mode="clip"``.
     """
     if data.ndim == 0:
         raise ValueError(f"data must be at least 1-D, got shape {data.shape}.")
@@ -632,3 +627,75 @@ def segment_take(
     if clipped or (known_fill is not None and not known_fill.any()):
         return rows
     return _fill_out_of_range(rows, segment_ids, data.shape[0], fill_value)
+
+
+@overload
+def segment_take(
+    data: units.Quantity[E_M, E_KG, E_S, E_A, E_K],
+    segment_ids: Array,
+    *,
+    mode: Mode | str | None = None,
+    fill_value: units.Quantity[E_M, E_KG, E_S, E_A, E_K] | None = None,
+) -> units.Quantity[E_M, E_KG, E_S, E_A, E_K]: ...
+@overload
+def segment_take(
+    data: Array,
+    segment_ids: Array,
+    *,
+    mode: Mode | str | None = None,
+    fill_value: ArrayLike | None = None,
+) -> Array: ...
+def segment_take(
+    data: units.Quantity[E_M, E_KG, E_S, E_A, E_K] | Array,
+    segment_ids: Array,
+    *,
+    mode: Mode | str | None = None,
+    fill_value: units.Quantity[E_M, E_KG, E_S, E_A, E_K] | ArrayLike | None = None,
+) -> units.Quantity[E_M, E_KG, E_S, E_A, E_K] | Array:
+    """Gather rows of `data` by segment id, summing the cotangents stably.
+
+    A quantity keeps its dimension, and `fill_value` then carries the same
+    dimension as `data`.
+
+    The forward pass is an exact gather. The reverse pass sums the cotangents
+    of each row through [segment_sum][kups.core.utils.segment.segment_sum]
+    instead of a serial scatter-add. With the same `mode` and a zero
+    `fill_value` the two are exact adjoints of each other, so repeated
+    differentiation keeps using the wide accumulator.
+
+    Args:
+        data: Rows to gather from, shape ``(num_segments, *feature_dims)``.
+        segment_ids: Row index per output, of any shape.
+        mode: How to treat ids outside ``[0, num_segments)``, spelled as for
+            [segment_sum][kups.core.utils.segment.segment_sum]; negative ids are
+            out of range. ``None`` gives those outputs `fill_value`; ``"clip"``
+            clamps them to the first or last row, or gives zero if `data` is
+            empty.
+        fill_value: Value of out-of-range outputs under the default `mode`;
+            ``None`` means zero, which keeps the gather linear. A nonzero fill
+            makes it affine, so ``jax.linear_transpose`` sees only the linear
+            part. Rejected under ``"clip"`` if known to be nonzero at trace time.
+
+    Returns:
+        Gathered rows of shape ``(*segment_ids.shape, *feature_dims)`` with
+        `data`'s dtype.
+
+    Raises:
+        ValueError: If `data` or `segment_ids` is scalar, `mode` is unknown or
+            unsupported, or `fill_value` is known at trace time to be nonzero
+            under ``mode="clip"``.
+        DimensionError: If `fill_value` measures something other than `data`,
+            a plain fill next to a quantity included.
+    """
+    if fill_value is not None and units.dim_of(fill_value) != units.dim_of(data):
+        raise units.DimensionError(
+            "segment_take: fill_value must have data's dimension."
+        )
+    return units.apply(
+        _segment_take,
+        data,
+        segment_ids,
+        mode=mode,
+        fill_value=fill_value,
+        dim=units.dim_of(data),
+    )

@@ -8,7 +8,9 @@ import jax.numpy as jnp
 import numpy.testing as npt
 import pytest
 
+from kups.core import units
 from kups.core.utils.quaternion import Quaternion
+from test.units import A
 
 
 class TestQuaternionBasics:
@@ -175,6 +177,13 @@ class TestQuaternionVectorRotation:
         q = Quaternion(components)
         npt.assert_array_equal(q[0].components, jnp.array([1.0, 0.0, 0.0, 0.0]))
         npt.assert_array_equal(q[1:].components, components[1:])
+
+    def test_length_rotates_to_length(self):
+        q = Quaternion(jnp.array([[0.5, 0.5, 0.5, 0.5], [0.6, 0.8, 0.0, 0.0]]))
+        positions = jnp.array([[1.0, 2.0, 3.0], [-0.5, 0.0, 4.0]])
+        rotated = positions * A @ q
+        assert units.dim_of(rotated) == units.dim_of(A)
+        npt.assert_allclose(rotated.to(A), positions @ q, rtol=1e-6)
 
 
 class TestQuaternionEdgeCases:

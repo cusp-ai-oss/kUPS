@@ -6,6 +6,8 @@
 ``_structure_factor_full`` selects factored phase grids on CPU, direct sums on
 GPU, or bounded explicit tiles. The tiled path also bounds derivative workspace
 when ``tiled=True``. Each kernel accepts signed charges for incremental deltas.
+``_structure_factor_full`` takes quantities; the kernels behind it run on
+magnitudes in Å, 1/Å and e.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from kups.core import units
 from kups.core.data import Index, Table
 from kups.core.typing import SystemId
 from kups.core.utils.jax import dataclass
@@ -184,12 +187,20 @@ def _structure_factor_grid(
         return sf.reshape(n_systems, -1, 2).astype(dtype)
 
     if num_chunks == 1:
-        sf = grid(jax.tree.map(lambda t: t[0], tiles))
+
+        def first_tile(t: Array) -> Array:
+            return t[0]
+
+        sf = grid(jax.tree.map(first_tile, tiles))
     else:
+
+        def add_tile(
+            acc: Array, tile: tuple[Array, Array, Index[SystemId]]
+        ) -> tuple[Array, None]:
+            return acc + grid(tile), None
+
         sf, _ = jax.lax.scan(
-            jax.checkpoint(
-                lambda acc, tile: (acc + grid(tile), None), prevent_cse=False
-            ),
+            jax.checkpoint(add_tile, prevent_cse=False),
             jnp.zeros((n_systems, len(rows) * n_z, 2), dtype),
             tiles,
         )
@@ -199,10 +210,10 @@ def _structure_factor_grid(
 
 
 def _structure_factor_full(
-    positions: Array,
-    charges: Array,
-    kvecs: Array,
-    inverse_vectors: Array | None = None,
+    positions: units.Length,
+    charges: units.Charge,
+    kvecs: units.Wavenumber,
+    inverse_vectors: units.Wavenumber | None = None,
     *,
     batch_mask: Index[SystemId],
     bound: ReciprocalGridBound = (0, 0, 0),
@@ -210,14 +221,60 @@ def _structure_factor_full(
     k_chunk_size: int = _DEFAULT_RECIPROCAL_K_CHUNK,
     tiled: bool = False,
     grid_index: Array | np.ndarray | None = None,
-) -> Array:
+) -> units.Charge:
     """Select CPU phase grids, fused GPU values, or tiled explicit sums.
 
     Signed charges allow the same reduction to evaluate incremental deltas.
-    ``grid_index`` locates the k-vectors inside the phase grid, shaped
-    ``(n_systems, n_kvecs)``, and is required there; NumPy indices let the grid
-    be cropped to the rows the k-vectors occupy.
+
+    Args:
+        positions: Particle positions, ``(n_particles, 3)``.
+        charges: Signed particle charges, ``(n_particles,)``.
+        kvecs: Cartesian reciprocal vectors, ``(n_systems, n_kvecs, 3)``.
+        inverse_vectors: Inverse cell matrices for the phase grid, ``(n_systems, 3, 3)``.
+        batch_mask: System of each particle.
+        bound: Phase-grid axis bounds; ``(0, 0, 0)`` disables the grid.
+        particle_chunk_size: Maximum particles per tile.
+        k_chunk_size: Maximum k-vectors per tile.
+        tiled: Force bounded explicit tiles.
+        grid_index: Positions of the k-vectors in the phase grid,
+            ``(n_systems, n_kvecs)``; required when ``bound`` enables the grid.
+            NumPy indices let the grid be cropped to the rows the k-vectors
+            occupy.
+
+    Returns:
+        Real and imaginary structure factors, ``(n_systems, n_kvecs, 2)``.
     """
+    # k·r is dimensionless, so any one base works for the kernel.
+    bs = units.base_of(charges)
+    sf = _structure_factor_magnitudes(
+        positions.rebase(bs).value,
+        charges.rebase(bs).value,
+        kvecs.rebase(bs).value,
+        None if inverse_vectors is None else inverse_vectors.rebase(bs).value,
+        batch_mask=batch_mask,
+        bound=bound,
+        particle_chunk_size=particle_chunk_size,
+        k_chunk_size=k_chunk_size,
+        tiled=tiled,
+        grid_index=grid_index,
+    )
+    return units.from_dim(sf, units.CHARGE, bs)
+
+
+def _structure_factor_magnitudes(
+    positions: Array,
+    charges: Array,
+    kvecs: Array,
+    inverse_vectors: Array | None,
+    *,
+    batch_mask: Index[SystemId],
+    bound: ReciprocalGridBound,
+    particle_chunk_size: int,
+    k_chunk_size: int,
+    tiled: bool,
+    grid_index: Array | np.ndarray | None,
+) -> Array:
+    """``_structure_factor_full`` on magnitudes in Å, e and 1/Å."""
     if particle_chunk_size < 1 or k_chunk_size < 1:
         raise ValueError("Reciprocal chunk sizes must be positive")
     n, ns, nk = len(positions), batch_mask.num_labels, kvecs.shape[1]
@@ -289,14 +346,16 @@ def _sorted_particle_tiles(
         axis=1,
     )
     local_ids = jnp.cumsum(starts, axis=1, dtype=jnp.int32) - 1
+
     # A tile touches at most min(systems, particles) valid systems.
-    destinations = jax.vmap(
-        lambda ids, groups: (
+    def tile_destinations(ids: Array, groups: Array) -> Array:
+        return (
             jnp.full(min(n_systems, chunk), n_systems, dtype=jnp.int32)
             .at[groups]
             .set(ids, mode="drop")
         )
-    )(system_ids, local_ids)
+
+    destinations = jax.vmap(tile_destinations)(system_ids, local_ids)
     return _ParticleTiles(positions, charges, system_ids, local_ids, destinations)
 
 
@@ -304,15 +363,19 @@ def _accumulate_structure_factor(
     acc: KahanSummand[Array], partial: Array, destinations: Array
 ) -> KahanSummand[Array]:
     """Add a tile's partial sums to its distinct, valid system destinations."""
-    old = jax.tree.map(lambda a: a.at[destinations].get(mode="fill", fill_value=0), acc)
+
+    def gather(a: Array) -> Array:
+        return a.at[destinations].get(mode="fill", fill_value=0)
+
+    old = jax.tree.map(gather, acc)
     updated = old + partial
     # Compensation has zero tangent; stopping it avoids retaining every accumulator.
     updated = KahanSummand(updated.value, jax.lax.stop_gradient(updated.compensate))
-    return jax.tree.map(
-        lambda a, u: a.at[destinations].set(u, mode="drop", unique_indices=True),
-        acc,
-        updated,
-    )
+
+    def scatter(a: Array, u: Array) -> Array:
+        return a.at[destinations].set(u, mode="drop", unique_indices=True)
+
+    return jax.tree.map(scatter, acc, updated)
 
 
 def _structure_factor_tiled(

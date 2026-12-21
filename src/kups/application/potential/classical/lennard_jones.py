@@ -16,12 +16,18 @@ constant parameters, the cache is read from a conventional ``lj_cache`` attribut
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
 from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Table
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import Lens, const_lens, identity_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
@@ -55,18 +61,14 @@ from kups.potential.classical.lennard_jones import (
     make_global_lennard_jones_tail_correction_pressure,
     make_lennard_jones_potential,
 )
-from kups.potential.common.geometry import (
-    Geometry,
-    PositionsAndCell,
-    position_and_cell_idx_view,
-)
 from kups.potential.common.graph import GRAPH_GEOMETRY, IsParticleProbe
 from kups.potential.common.rigid_body_composition import RigidBodyComposition
 
 
 class HasLJParticlesAndSystems(
     IsState[IsLJGraphParticles, HasCell[AnyPeriodicity]], Protocol
-): ...
+):
+    """State whose particles carry Lennard-Jones graph data and whose systems carry a unit cell."""
 
 
 class IsLJGraphState(
@@ -108,9 +110,9 @@ def make_lennard_jones_from_state[State](
     probe: None = None,
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Any] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -138,16 +140,16 @@ def make_lennard_jones_from_state[State, P: Patch[Any]](
         IsLJState[
             HasCache[
                 LennardJonesParameters,
-                KahanSummand[PotentialOut[PositionsAndCell, EmptyType]],
+                KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]],
             ]
         ],
     ],
     probe: Probe[State, P, IsParticleProbe[IsLJGraphParticles]],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Any] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
 @overload
@@ -167,9 +169,9 @@ def make_lennard_jones_from_state[State](
     probe: None = None,
     *,
     parameters: LennardJonesParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Any] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -189,22 +191,24 @@ def make_lennard_jones_from_state[State, P: Patch[Any]](
 def make_lennard_jones_from_state[State, P: Patch[Any]](
     state: Lens[
         State,
-        IsCachedLJGraphState[KahanSummand[PotentialOut[PositionsAndCell, EmptyType]]],
+        IsCachedLJGraphState[
+            KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]]
+        ],
     ],
     probe: Probe[State, P, IsParticleProbe[IsLJGraphParticles]],
     *,
     parameters: LennardJonesParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[Any] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
-def make_lennard_jones_from_state(
-    state: Any,
+def make_lennard_jones_from_state[State](
+    state: Lens[State, IsLJGraphState],
     probe: Any = None,
     *,
     parameters: LennardJonesParameters | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Any] = AdaptiveNeighborList.from_state,
 ) -> Any:
     """Create a LJ potential from a typed state, optionally with incremental updates.
@@ -220,6 +224,7 @@ def make_lennard_jones_from_state(
         gradient: Relaxation filter ``Lens[Geometry, PositionsAndCell]`` selecting the
             optimizer DOFs. ``None`` computes no gradients (the default). Composed with
             ``GRAPH_GEOMETRY`` into the potential's gradient lens.
+        neighborlist_factory: Builds the neighbor list from the sub-state and cutoff.
 
     Returns:
         Configured Lennard-Jones potential.
@@ -229,10 +234,12 @@ def make_lennard_jones_from_state(
     if gradient is not None:
         gradient_lens = GRAPH_GEOMETRY.nest(gradient)
         patch_idx_view = position_and_cell_idx_view
+    param_state = cast(Lens[State, IsLJState[Any]], state)
+    cache_state = cast(Lens[State, IsCachedLJGraphState[Any]], state)
     if parameters is not None:
         param_view = const_lens(parameters)
     else:
-        param_view = state.focus(
+        param_view = param_state.focus(
             lambda x: (
                 x.lj_parameters.data
                 if isinstance(x.lj_parameters, HasCache)
@@ -242,13 +249,13 @@ def make_lennard_jones_from_state(
     cache_view = None
     if probe is not None:
         if parameters is None:
-            param_view = state.focus(lambda x: x.lj_parameters.data)
-            cache_view = state.focus(lambda x: x.lj_parameters.cache)
+            param_view = param_state.focus(lambda x: x.lj_parameters.data)
+            cache_view = param_state.focus(lambda x: x.lj_parameters.cache)
         else:
-            cache_view = state.focus(lambda x: x.lj_cache)
+            cache_view = cache_state.focus(lambda x: x.lj_cache)
         patch_idx_view = patch_idx_view or empty_patch_idx_view
 
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
+    def neighborlist_view(s: State) -> NeighborList[Literal[2]]:
         return neighborlist_factory(state(s), param_view(s).cutoff)
 
     return make_lennard_jones_potential(
@@ -294,9 +301,9 @@ def make_lennard_jones_tail_correction_from_state[
     state: Lens[InState, State],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     composition: RigidBodyComposition[InState, HasLabels] | None = None,
-) -> Potential[InState, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[InState, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -314,16 +321,16 @@ def make_lennard_jones_tail_correction_from_state[State](
     state: Lens[State, IsLJGraphState],
     *,
     parameters: GlobalTailCorrectedLennardJonesParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     composition: RigidBodyComposition[State, HasLabels] | None = None,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
-def make_lennard_jones_tail_correction_from_state(
-    state: Any,
+def make_lennard_jones_tail_correction_from_state[State](
+    state: Lens[State, IsLJGraphState],
     *,
     parameters: GlobalTailCorrectedLennardJonesParameters | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     composition: RigidBodyComposition[Any, HasLabels] | None = None,
 ) -> Any:
     """Create a global tail-corrected LJ potential from a typed state.
@@ -345,10 +352,11 @@ def make_lennard_jones_tail_correction_from_state(
     gradient_lens: Any = EMPTY_LENS
     if gradient is not None:
         gradient_lens = GRAPH_GEOMETRY.nest(gradient)
+    param_state = cast(Lens[State, IsLJState[Any]], state)
     if parameters is not None:
         param_view: Any = const_lens(parameters)
     else:
-        param_view = state.focus(
+        param_view = param_state.focus(
             lambda x: (
                 x.lj_parameters.data
                 if isinstance(x.lj_parameters, HasCache)
@@ -371,7 +379,7 @@ def global_lennard_jones_tail_correction_pressure_from_state(
     state: IsGlobalTailCorrectedIsLJState,
     *,
     parameters: GlobalTailCorrectedLennardJonesParameters | None = None,
-) -> Table[SystemId, Array]:
+) -> Table[SystemId, units.Pressure]:
     """Create long-range pressure correction from a typed state.
 
     When ``parameters`` is given it is bound with a constant lens and the state

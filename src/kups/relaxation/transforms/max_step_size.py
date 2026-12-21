@@ -18,14 +18,14 @@ from typing import Any, override
 import jax
 import jax.numpy as jnp
 
-from kups.core.data.index import Index
 from kups.core.typing import PyTree
 from kups.core.utils.jax import dataclass, field, tree_copy
-from kups.relaxation.optimizer import Optimizer
-from kups.relaxation.transforms._segmented_tree import (
+from kups.core.utils.segmented_tree import (
+    single_segment_prefix,
     tree_scale_per_row,
     tree_segment_max,
 )
+from kups.relaxation.optimizer import ResetLayout, Resettable
 
 
 @dataclass
@@ -42,7 +42,7 @@ class MaxStepSizeState:
 
 
 @dataclass
-class MaxStepSize[Params](Optimizer[Params, MaxStepSizeState]):
+class MaxStepSize[Params](Resettable[Params, MaxStepSizeState]):
     """Clip updates so no element of any system moves more than ``max_step_size``.
 
     Per-element norms are computed along the last axis. For every system, the
@@ -75,7 +75,7 @@ class MaxStepSize[Params](Optimizer[Params, MaxStepSizeState]):
         del params, kwargs
         index_prefix = state.index_prefix
         if index_prefix is None:
-            index_prefix = jax.tree.map(lambda x: Index.new((0,) * len(x)), updates)
+            index_prefix = single_segment_prefix(updates)
         per_particle_size = jax.tree.map(
             functools.partial(jnp.linalg.norm, axis=-1), updates
         )
@@ -85,3 +85,11 @@ class MaxStepSize[Params](Optimizer[Params, MaxStepSizeState]):
         )
         updates = tree_scale_per_row(updates, scale, index_prefix)
         return updates, state
+
+    @property
+    @override
+    def reset_layout(
+        self,
+    ) -> ResetLayout[MaxStepSizeState, tuple[()], tuple[()]]:
+        """Nothing per system: the state only holds the index prefix from ``init``."""
+        return ResetLayout.empty()

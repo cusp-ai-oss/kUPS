@@ -10,7 +10,8 @@ MD, MCMC, and relaxation application modules.
 from __future__ import annotations
 
 import logging
-from typing import Callable, Protocol
+from collections.abc import Callable
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
@@ -32,8 +33,8 @@ from kups.core.utils.jax import (
     jit,
     key_chain,
     no_post_init,
-    tree_where_broadcast_last,
 )
+from kups.core.utils.ops import where_broadcast_last
 
 __all__ = [
     "propagate_and_fix",
@@ -48,7 +49,12 @@ class CycleFunction[State](Protocol):
 
 @dataclass
 class CycleSamples[Sample]:
-    """Stack sample leaves without adding a time axis to indexed table metadata."""
+    """Stack sample leaves without adding a time axis to indexed table metadata.
+
+    Attributes:
+        arrays: Flattened sample leaves, each with a leading cycle axis.
+        structure: Tree structure of one sample.
+    """
 
     arrays: tuple[Array, ...]
     structure: jax.tree_util.PyTreeDef = field(static=True)
@@ -85,7 +91,7 @@ def make_sampled_cycle_function[State, Sample](
         updated, samples = jax.lax.scan(step, state, keys)
         # A capacity repair must retry the entire block with the same keys.
         valid = check_assertions(jax.tree.leaves(updated)[0])
-        updated = tree_where_broadcast_last(valid, updated, state)
+        updated = where_broadcast_last(valid, updated, state)
         return updated, samples
 
     return jit(as_result_function(block), donate_argnums=(1,))

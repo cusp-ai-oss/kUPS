@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.capacity import Capacity, FixedCapacity
 from kups.core.cell import AnyPeriodicity, Cell, MaterializedFrame
 from kups.core.data import Index, Table
@@ -39,7 +40,7 @@ from kups.core.lens import bind
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.types import (
     CandidateBatch,
-    NeighborListPoints,
+    FractionalPoints,
     NeighborListSystems,
     PipelineContext,
 )
@@ -49,15 +50,26 @@ from kups.core.utils.jax import dataclass
 
 def num_cells(
     systems: NeighborListSystems,
-    cutoff: Array,
+    cutoff: units.Length,
     *,
     eps: float = 1e-6,
 ) -> Array:
+    """Per-axis spatial bin counts whose bins are at least one cutoff wide.
+
+    Args:
+        systems: Systems whose cells are binned, batched ``(n_sys,)``.
+        cutoff: Cutoff per system, ``(n_sys,)``.
+        eps: Ratio of cutoff to face length below which an axis counts as
+            degenerate and gets one bin.
+
+    Returns:
+        Bin counts of shape ``(n_sys, 3)``, at least one per axis.
+    """
     # Reciprocal vectors are the columns of inverse_vectors (row-vector lattices).
-    inv_norms: jax.Array = jnp.linalg.norm(systems.cell.inverse_vectors, axis=-2)
-    face_lengths = 1.0 / jnp.where(inv_norms < eps, jnp.ones_like(inv_norms), inv_norms)
-    num_bins = jnp.maximum((face_lengths / cutoff[..., None]).astype(int), 1)
-    return num_bins
+    # cutoff / face length, dimensionless.
+    ratio = cutoff[..., None] * units.norm(systems.cell.inverse_vectors, axis=-2)
+    bins = 1.0 / jnp.where(ratio < eps, 1.0, ratio)
+    return jnp.maximum(bins.astype(int), 1)
 
 
 @dataclass
@@ -67,6 +79,10 @@ class Candidates:
     Not the pipeline carrier — selectors convert ``Candidates`` into a
     ``CandidateBatch`` (via ``replicate_for_images`` or
     ``make_batch_with_mic``) before returning.
+
+    Attributes:
+        key_idx: Key particle of each candidate pair.
+        query_idx: Query particle of each candidate pair.
     """
 
     key_idx: Index[ParticleId]
@@ -143,7 +159,7 @@ def _generate_image_offsets(images: jax.Array, out_size: Capacity[int]) -> jax.A
     return jnp.stack([i, j, k], axis=1)
 
 
-def candidate_image_counts(cells: Cell[AnyPeriodicity], cutoffs: Array) -> Array:
+def candidate_image_counts(cells: Cell[AnyPeriodicity], cutoffs: units.Length) -> Array:
     """Return per-system, per-axis periodic-image window widths.
 
     Each periodic axis needs ``ceil(2 * cutoff / perpendicular_length)``
@@ -163,10 +179,10 @@ def candidate_image_counts(cells: Cell[AnyPeriodicity], cutoffs: Array) -> Array
 
 def _get_candidate_images(
     candidates: Candidates,
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
-    cutoffs: Array,
+    cutoffs: units.Length,
     out_size: Capacity[int],
 ) -> tuple[Array, Array]:
     """Replicate each candidate across its periodic-image window.
@@ -194,8 +210,17 @@ def _get_candidate_images(
         .get()
     )
     per_candidate = jnp.prod(images, axis=-1)
-    out_size = out_size.generate_assertion(per_candidate.sum())
     num_cands = candidates.key_idx.size
+    required = per_candidate.sum()
+    if out_size.size <= num_cands:
+        # A buffer no larger than the candidates keeps only the minimum image
+        # (below), which is exact only while no candidate reaches a second image.
+        # Otherwise require more room than there are candidates, so the fix grows
+        # the buffer into the replication path instead of dropping images.
+        required = jnp.where(
+            (per_candidate > 1).any(), jnp.maximum(required, num_cands + 1), required
+        )
+    out_size = out_size.generate_assertion(required)
     if num_cands == 0 or out_size.size <= num_cands:
         offset = jnp.zeros((num_cands, 3), dtype=keys.data.positions.dtype)
         return jnp.arange(num_cands), offset
@@ -220,8 +245,8 @@ def _get_candidate_images(
 
 def _minimum_image_shifts(
     candidates: Candidates,
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> Array:
     """Compute minimum-image fractional shifts for each candidate pair."""
@@ -235,8 +260,8 @@ def _minimum_image_mask(
     replicated: Candidates,
     offsets: Array,
     idx: Array,
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
     num_candidates: int,
 ) -> Array:
@@ -254,7 +279,7 @@ def _minimum_image_mask(
         queries[replicated.query_idx].positions,
         frames[key_points.system],
         offsets,
-    )
+    ).value
     num_segments = num_candidates + 1
     seg_min = jax.ops.segment_min(dist_sq, idx, num_segments=num_segments)
     rows = jnp.arange(dist_sq.shape[0])
@@ -269,8 +294,8 @@ def _minimum_image_mask(
 
 def make_batch_with_mic(
     candidates: Candidates,
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> CandidateBatch[Literal[2]]:
     """Pack raw candidates with minimum-image shifts; ``is_minimum_image=all-True``."""
@@ -289,19 +314,17 @@ def candidates_to_batch(
 ) -> CandidateBatch[Literal[2]]:
     """Pack ``(candidates, flat shifts, is_min)`` into a ``CandidateBatch[2]``."""
     # Bipartite candidates index the union of the disjoint key and query ids.
-    indices = Index.concatenate(candidates.key_idx, candidates.query_idx)
-    edges: Edges[Literal[2]] = Edges(
-        indices.reshape(2, -1).T, jnp.expand_dims(shifts, axis=-2)
-    )
+    indices = Index.stack(candidates.key_idx, candidates.query_idx, axis=-1)
+    edges: Edges[Literal[2]] = Edges(indices, jnp.expand_dims(shifts, axis=-2))
     return CandidateBatch(edges=edges, is_minimum_image=is_minimum_image)
 
 
 def replicate_for_images(
     candidates: Candidates,
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
-    cutoffs: Table[SystemId, Array],
+    cutoffs: Table[SystemId, units.Length],
     max_image_candidates: Capacity[int] | None,
 ) -> CandidateBatch[Literal[2]]:
     """Replicate candidates across their periodic-image windows.
@@ -317,7 +340,9 @@ def replicate_for_images(
 
     Args:
         candidates: Raw candidate pair indices.
-        keys, queries, systems: Pipeline tables (fractional coords).
+        keys: Key points of the pipeline (fractional coords).
+        queries: Query points of the pipeline (fractional coords).
+        systems: Per-system pipeline data.
         cutoffs: Per-system cutoff.
         max_image_candidates: Capacity for replicated-candidates buffer.
             When ``None``, falls back to ``FixedCapacity(candidates.key_idx.size)``
@@ -359,7 +384,7 @@ def real_distance_sq(
     query_positions: Array,
     frames: MaterializedFrame,
     shifts: Array,
-) -> Array:
+) -> units.Area:
     """Squared real-space distance between already-broadcast candidate pairs.
 
     Args:
@@ -373,4 +398,4 @@ def real_distance_sq(
     """
     deltas = key_positions - query_positions - shifts
     real_deltas = frames.to_real(deltas)
-    return jnp.einsum("...d,...d->...", real_deltas, real_deltas)
+    return units.einsum("...d,...d->...", real_deltas, real_deltas)

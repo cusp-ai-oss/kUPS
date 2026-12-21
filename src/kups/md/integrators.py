@@ -1,21 +1,26 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""Molecular dynamics integrators built from composable steps.
+
+Velocity Verlet (NVE), BAOAB Langevin and CSVR (NVT), and stochastic cell
+rescaling and BAOAB Langevin barostats (NPT).
+"""
+
 from __future__ import annotations
 
-from typing import Any, Literal, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 from jax import Array
-from typing_extensions import Protocol
 
+from kups.core import units
 from kups.core.cell import (
     AnyPeriodicity,
     Cell,
     Periodic3D,
 )
-from kups.core.constants import BOLTZMANN_CONSTANT
 from kups.core.data import Table
 from kups.core.lens import Lens, View, bind
 from kups.core.propagator import Propagator, SequentialPropagator
@@ -41,8 +46,9 @@ from kups.core.typing import (
     ParticleId,
     SystemId,
 )
+from kups.core.units import magnitudes
 from kups.core.utils.functools import pipe
-from kups.core.utils.jax import dataclass, field, tree_map, vectorize
+from kups.core.utils.jax import dataclass, field
 from kups.core.utils.math import solve_affine_ode
 from kups.core.utils.random import sample_like, segment_chi_squared
 from kups.md.observables import (
@@ -53,20 +59,23 @@ from kups.md.observables import (
 )
 from kups.observables.stress import stress_via_virial_theorem
 
-type Time = Array
-type Mass = Array
-type Energy = Array
-type Temperature = Array
-type Pressure = Array
-type Stress = Array
-
 type Integrator = Literal[
-    "verlet", "baoab_langevin", "csvr", "csvr_npt", "baoab_npt_langevin"
+    "verlet",
+    "baoab_langevin",
+    "csvr",
+    "csvr_npt",
+    "csvr_npt_euler",
+    "baoab_npt_langevin",
 ]
 
 # χ constant in the Gao-Fang-Wang NPT Langevin barostat-pressure term
 # (Appendix A, ν/d − 1). For 3D lower-triangular cell with ν = d(d+1)/2 = 6.
 _GAO_CHI: int = 1
+
+
+def _thermal_energy(temperature: units.Temperature) -> units.Energy:
+    """Thermal energy $k_B T$ in the dtype of the temperature."""
+    return units.constants.k_B.astype(temperature.dtype) * temperature
 
 
 @runtime_checkable
@@ -78,29 +87,29 @@ class Flow[State, PyTree](Protocol):
     """
 
     def __call__(
-        self, state: State, dt: Time, primal: PyTree, tangent: PyTree
+        self, state: State, dt: units.Time, primal: PyTree, tangent: units.Velocity
     ) -> PyTree:
         """Apply flow to update positions.
 
         Args:
             state: Current simulation state.
-            dt: Timestep $\\Delta t$ (units: time).
-            primal: Position $\\mathbf{r}$ (units: length).
-            tangent: Velocity $\\mathbf{v}$  (units: length/time).
+            dt: Timestep $\\Delta t$.
+            primal: Position $\\mathbf{r}$.
+            tangent: Velocity $\\mathbf{v}$.
 
         Returns:
-            Updated position (units: length).
+            Updated position.
         """
         ...
 
 
-@vectorize(signature=("(),(n),(n)->(n)"), excluded=frozenset({0}))
-def euclidean_flow(
-    state: Any,
-    dt: Time,
-    primal: Array,
-    tangent: Array,
-) -> Array:
+@units.vectorize(signature="(),(n),(n)->(n)", excluded=frozenset({0}))
+def euclidean_flow[State](
+    state: State,
+    dt: units.Time,
+    primal: units.Length,
+    tangent: units.Velocity,
+) -> units.Length:
     """Flow in unbounded Euclidean space without boundary conditions.
 
     Implements simple kinematic update:
@@ -111,12 +120,12 @@ def euclidean_flow(
 
     Args:
         state: Current simulation state (unused but required by Flow protocol)
-        dt: Timestep $\\Delta t$ (units: time)
-        primal: Position $\\mathbf{r}$ (units: length)
-        tangent: Velocity $\\mathbf{v}$ (units: length/time)
+        dt: Timestep $\\Delta t$
+        primal: Position $\\mathbf{r}$
+        tangent: Velocity $\\mathbf{v}$
 
     Returns:
-        Updated position $\\mathbf{r}_{\\text{new}}$ (units: length)
+        Updated position $\\mathbf{r}_{\\text{new}}$
     """
     return primal + tangent * dt
 
@@ -153,9 +162,11 @@ class WrapFlow[State, PyTree](Flow[State, PyTree]):
     flow: Flow[State, PyTree] = field(static=True)
 
     def __call__(
-        self, state: State, dt: Time, primal: PyTree, tangent: PyTree
+        self, state: State, dt: units.Time, primal: PyTree, tangent: units.Velocity
     ) -> PyTree:
-        return tree_map(self.cell(state).wrap, self.flow(state, dt, primal, tangent))
+        return units.tree_map(
+            self.cell(state).wrap, self.flow(state, dt, primal, tangent)
+        )
 
 
 def _half_time[S: HasIntegratorParams[HasTimeStep]](
@@ -223,7 +234,7 @@ class PositionStep[State](Propagator[State]):
 
     particles: Lens[State, Table[ParticleId, _PositionStepData]] = field(static=True)
     systems: View[State, Table[SystemId, HasTimeStep]] = field(static=True)
-    flow: Flow[State, Array] = field(static=True)
+    flow: Flow[State, units.Length] = field(static=True)
 
     def __call__(self, key: Array, state: State) -> State:
         """Apply position update step.
@@ -250,7 +261,8 @@ class PositionStep[State](Propagator[State]):
 
 
 @runtime_checkable
-class IsMomentumStepData(HasMomenta, HasForces, HasSystemIndex, Protocol): ...
+class IsMomentumStepData(HasMomenta, HasForces, HasSystemIndex, Protocol):
+    """Particle data a momentum step reads and writes: momenta, forces and system index."""
 
 
 @dataclass
@@ -302,11 +314,13 @@ class MomentumStep[State](Propagator[State]):
 
 
 @runtime_checkable
-class _MDParticleData(
+class MDParticleData(
     HasMomenta, HasPositions, HasForces, HasMasses, HasSystemIndex, Protocol
 ):
+    """Particle data MD integrators read and write: positions, momenta, masses, forces, gradients."""
+
     @property
-    def position_gradients(self) -> Array: ...
+    def position_gradients(self) -> units.Force: ...
 
 
 @runtime_checkable
@@ -315,10 +329,10 @@ class IsVerletParams(HasTimeStep, Protocol):
 
 
 def make_velocity_verlet_step[State](
-    particles: Lens[State, Table[ParticleId, _MDParticleData]],
+    particles: Lens[State, Table[ParticleId, MDParticleData]],
     systems: View[State, Table[SystemId, HasIntegratorParams[IsVerletParams]]],
     derivative_computation: Propagator[State],
-    flow: Flow[State, Array],
+    flow: Flow[State, units.Length],
 ) -> SequentialPropagator[State]:
     r"""Create a velocity Verlet integrator for molecular dynamics (NVE ensemble).
 
@@ -351,7 +365,7 @@ def make_velocity_verlet_step[State](
         DOI: 10.1063/1.442716
     """
     params = pipe(systems, _to_params)
-    params_half_time = pipe(systems, _half_time_params)  # Δt/2 [time]
+    params_half_time = pipe(systems, _half_time_params)  # Δt/2
     return SequentialPropagator(
         (
             MomentumStep(particles, params_half_time),
@@ -363,7 +377,8 @@ def make_velocity_verlet_step[State](
 
 
 @runtime_checkable
-class IsStochasticParticleData(HasMomenta, HasMasses, HasSystemIndex, Protocol): ...
+class IsStochasticParticleData(HasMomenta, HasMasses, HasSystemIndex, Protocol):
+    """Particle data the Langevin stochastic step reads and writes: momenta, masses and system index."""
 
 
 @runtime_checkable
@@ -423,23 +438,21 @@ class StochasticStep[State](Propagator[State]):
         particle_lens = self.particles.bind(state)
         particles = particle_lens.get()
         sys = self.system(state)[particles.data.system]
-        # kT: thermal energy [energy]
-        thermal_energy_per_particle = sys.temperature * BOLTZMANN_CONSTANT
+        # kT: thermal energy
+        thermal_energy_per_particle = _thermal_energy(sys.temperature)
         # Ornstein-Uhlenbeck coefficients
-        # c₁ = e^(-γΔt) [dimensionless]
+        # c₁ = e^(-γΔt)
         damping_factor = jax.numpy.exp(-sys.friction_coefficient * sys.time_step)
-        # c₂ = √(kT(1-e^(-2γΔt))) [√energy]
-        noise_amplitude = jax.numpy.sqrt(
-            thermal_energy_per_particle * (1 - damping_factor**2)
-        )
+        # c₂² = kT(1-e^(-2γΔt))
+        noise_variance = thermal_energy_per_particle * (1 - damping_factor**2)
 
-        # η ~ N(0,1) [dimensionless]
-        noise = sample_like(jax.random.normal, key, particles.data.momenta)
+        # η ~ N(0,1)
+        noise = sample_like(jax.random.normal, key, magnitudes(particles.data.momenta))
 
         # Exact OU solution: p_new = c₁·p + c₂·√m·η
         new_momenta = (
             damping_factor[..., None] * particles.data.momenta
-            + (noise_amplitude * jnp.sqrt(particles.data.masses))[..., None] * noise
+            + units.sqrt(noise_variance * particles.data.masses)[..., None] * noise
         )
         constrained_momenta = remove_center_of_mass_momentum(
             new_momenta, particles.data.masses, particles.data.system
@@ -447,8 +460,10 @@ class StochasticStep[State](Propagator[State]):
         # Deterministic gamma=0 or dt=0 steps should remain no-ops. For
         # active Langevin thermostats, keep the sampled ensemble in the
         # zero-total-momentum subspace used by the MD temperature analysis.
-        should_project = (sys.friction_coefficient > 0) & (sys.time_step > 0)
-        new_momenta = jnp.where(
+        should_project = (sys.friction_coefficient.value > 0) & (
+            sys.time_step.value > 0
+        )
+        new_momenta = units.where(
             should_project[..., None], constrained_momenta, new_momenta
         )
 
@@ -459,10 +474,10 @@ class StochasticStep[State](Propagator[State]):
 
 
 def make_baoab_langevin_step[State](
-    particles: Lens[State, Table[ParticleId, _MDParticleData]],
+    particles: Lens[State, Table[ParticleId, MDParticleData]],
     systems: View[State, Table[SystemId, HasIntegratorParams[IsBAOABLangevinParams]]],
     derivative_computation: Propagator[State],
-    flow: Flow[State, Array],
+    flow: Flow[State, units.Length],
 ) -> SequentialPropagator[State]:
     r"""Create BAOAB Langevin integrator for canonical (NVT) ensemble sampling.
 
@@ -521,7 +536,8 @@ class IsCSVRParams(
 
 
 @runtime_checkable
-class IsCSVRParticleData(HasMomenta, HasMasses, HasSystemIndex, Protocol): ...
+class IsCSVRParticleData(HasMomenta, HasMasses, HasSystemIndex, Protocol):
+    """Particle data the CSVR thermostat reads and writes: momenta, masses and system index."""
 
 
 @dataclass
@@ -578,13 +594,13 @@ class CSVRStep[State](Propagator[State]):
         # Extract parameters
         system = self.systems(state)
         particles = self.particles.get(state)
-        # Δt: timestep [time]
+        # Δt: timestep
         timestep = system.data.time_step
-        # kT: thermal energy [energy]
-        target_thermal_energy = system.data.temperature * BOLTZMANN_CONSTANT
-        # τ: thermostat time constant [time]
+        # kT: thermal energy
+        target_thermal_energy = _thermal_energy(system.data.temperature)
+        # τ: thermostat time constant
         thermostat_timescale = system.data.thermostat_time_constant
-        # N_dof: degrees of freedom [dimensionless]
+        # N_dof: degrees of freedom
         # TODO: Update once we have constraints that could limit the degrees of freedom
         degrees_of_freedom = particles.data.system.counts.data * 3 - 3
 
@@ -592,39 +608,42 @@ class CSVRStep[State](Propagator[State]):
         per_particle_ke = particle_kinetic_energy(
             particles.data.momenta, particles.data.masses
         )
-        # K: total kinetic energy per system [energy]
+        # K: total kinetic energy per system
         kinetic_energy = particles.data.system.sum_over(per_particle_ke)
         kinetic_energy_current = kinetic_energy.data
-        # K_target = N_dof·kT/2 [energy]
+        # K_target = N_dof·kT/2
         kinetic_energy_target = degrees_of_freedom * target_thermal_energy / 2
 
         # Generate random numbers for scaling
         key1, key2 = jax.random.split(key)
-        # R₁ ~ N(0,1) [dimensionless]
-        gaussian_noise = jax.random.normal(key1, dtype=float)
+        # R₁ ~ N(0,1)
+        gaussian_noise = jax.random.normal(key1, dtype=kinetic_energy_current.dtype)
 
-        # R₂ ~ χ²(N_dof-1) [dimensionless]
+        # R₂ ~ χ²(N_dof-1)
         chi_squared_noise = segment_chi_squared(
-            key2, particles.data.system, degrees_of_freedom - 1
+            key2,
+            particles.data.system,
+            degrees_of_freedom - 1,
+            dtype=kinetic_energy_current.dtype,
         )
 
         # CSVR scaling coefficients
-        # c₁ = e^(-Δt/τ) [dimensionless]
+        # c₁ = e^(-Δt/τ)
         exponential_decay = jnp.exp(-timestep / thermostat_timescale)
-        # c₂ = (1-c₁)·K_target/(K_current·N_dof) [dimensionless]
+        # c₂ = (1-c₁)·K_target/(K_current·N_dof)
         correction_factor = (
             (1 - exponential_decay)
             * kinetic_energy_target
             / (kinetic_energy_current * degrees_of_freedom)
         )
 
-        # α² = c₁ + c₂(R₁² + R₂) + 2R₁√(c₁c₂) [dimensionless]
+        # α² = c₁ + c₂(R₁² + R₂) + 2R₁√(c₁c₂)
         scaling_squared = (
             exponential_decay
             + correction_factor * (gaussian_noise**2 + chi_squared_noise)
             + 2 * gaussian_noise * jnp.sqrt(exponential_decay * correction_factor)
         )
-        # α = √(α²), ensure non-negative [dimensionless]
+        # α = √(α²), ensure non-negative
         velocity_scale = jnp.sqrt(jnp.maximum(scaling_squared, 0.0))
 
         # Scale momenta by system
@@ -640,10 +659,10 @@ class CSVRStep[State](Propagator[State]):
 
 
 def make_csvr_step[State](
-    particles: Lens[State, Table[ParticleId, _MDParticleData]],
+    particles: Lens[State, Table[ParticleId, MDParticleData]],
     systems: View[State, Table[SystemId, HasIntegratorParams[IsCSVRParams]]],
     derivative_computation: Propagator[State],
-    flow: Flow[State, Array],
+    flow: Flow[State, units.Length],
 ) -> SequentialPropagator[State]:
     r"""Create CSVR integrator for canonical (NVT) ensemble sampling.
 
@@ -722,52 +741,31 @@ class IsMDSystemNPT(IsMDSystemNPTBase, HasIntegratorParams[IsCSVRNPTParams], Pro
 
 
 @runtime_checkable
-class _BarostatParticleData(_MDParticleData, Protocol): ...
+class _BarostatParticleData(MDParticleData, Protocol): ...
 
 
 @dataclass
 class StochasticCellRescalingStep[State](Propagator[State]):
     """Stochastic cell rescaling barostat for NPT ensemble sampling.
 
-    Implements the isotropic stochastic cell rescaling algorithm (Bernetti & Bussi, 2020)
-    that correctly samples the NPT ensemble. This first-order barostat includes a
-    stochastic term to ensure proper volume fluctuations, unlike the Berendsen
-    barostat which artificially suppresses fluctuations.
-
-    The algorithm scales both the simulation box and particle positions by a
-    factor $\\mu$ determined by:
+    Isotropic stochastic cell rescaling (Bernetti & Bussi 2020). Unlike
+    Berendsen, the stochastic term gives correct NPT volume fluctuations. Box
+    and positions are scaled by
 
     $$\\mu \\approx 1 + \\frac{\\Delta t}{\\tau_P} \\beta (P - P_0) + \\sqrt{\\frac{2k_B T \\beta \\Delta t}{\\tau_P V}} \\, R$$
 
-    where:
-
-    - $\\tau_P$ = pressure coupling time constant
-    - $P$ = instantaneous pressure
-    - $P_0$ = target pressure
-    - $\\beta$ = isothermal compressibility
-    - $k_B T$ = thermal energy
-    - $V$ = box volume
-    - $R \\sim \\mathcal{N}(0,1)$ = Gaussian random noise
-
-    The scaling is applied to both box and positions:
-
-    $$\\mathbf{L}_{\\text{new}} = \\mu \\mathbf{L}, \\quad \\mathbf{r}_{\\text{new}} = \\mu \\mathbf{r}$$
-
-    **Important:** The [Cell][kups.core.cell.Cell] must be reconstructed after
-    scaling to ensure the cached volume is recomputed correctly.
-
-    Type Parameters:
-        State: Simulation state type
+    with coupling time $\\tau_P$, target pressure $P_0$, compressibility
+    $\\beta$, volume $V$ and $R \\sim \\mathcal{N}(0,1)$. The
+    [Cell][kups.core.cell.Cell] is rebuilt afterwards so its cached volume is
+    recomputed.
 
     Attributes:
-        particles: Lens to get/set indexed particle data (positions $\\mathbf{r}$, momenta $\\mathbf{p}$, masses $m$)
-        systems: Lens to get/set system data (lattice vectors $\\mathbf{L}$, stress tensor $\\mathbf{W}$,
-            time step $\\Delta t$, temperature $T$, target pressure $P_0$,
-            barostat time constant $\\tau_P$, compressibility $\\beta$, minimum scale factor $\\mu_{\\text{min}}$)
+        particles: Lens to particle positions, momenta and masses.
+        systems: Lens to system cell, stress and NPT integrator parameters
+            ($\\Delta t$, $T$, $P_0$, $\\tau_P$, $\\beta$, $\\mu_{\\text{min}}$).
 
     References:
-        Bernetti, M., & Bussi, G. (2020). Pressure control using stochastic
-        cell rescaling. J. Chem. Phys., 153(11), 114107.
+        Bernetti & Bussi, *J. Chem. Phys.* **153**, 114107 (2020).
         DOI: 10.1063/5.0020514
     """
 
@@ -793,28 +791,28 @@ class StochasticCellRescalingStep[State](Propagator[State]):
         # Extract parameters
         systems = self.systems.get(state)
         params = systems.data.integrator_params
-        # Δt: timestep [time]
+        # Δt: timestep
         timestep = params.time_step
-        # kT: thermal energy [energy]
-        thermal_energy = params.temperature * BOLTZMANN_CONSTANT
-        # P₀: target pressure [pressure]
+        # kT: thermal energy
+        thermal_energy = _thermal_energy(params.temperature)
+        # P₀: target pressure
         target_pressure = params.target_pressure
-        # τP: barostat time constant [time]
+        # τP: barostat time constant
         barostat_timescale = params.pressure_coupling_time
-        # β: isothermal compressibility [1/pressure]
+        # β: isothermal compressibility
         compressibility = params.compressibility
 
         # Get current state
         # Cell with lattice vectors L
         cell = systems.data.cell
-        # V: volume [length³]
+        # V: volume
         volume = cell.volume
         # Compute kinetic energy from particles
         particles = self.particles.bind(state).get()
         per_particle_ke = particle_kinetic_energy(
             particles.data.momenta, particles.data.masses
         )
-        # K: total kinetic energy per system [energy]
+        # K: total kinetic energy per system
         kinetic_energy = particles.data.system.sum_over(per_particle_ke).data
 
         # Full Cauchy stress via virial theorem:
@@ -834,7 +832,7 @@ class StochasticCellRescalingStep[State](Propagator[State]):
         # factor for lattice vectors is exp(dε/3) = (V_new/V)^(1/3).
 
         pressure_deviation = current_pressure - target_pressure
-        # dε: log-volume change [dimensionless]
+        # dε: log-volume change
         depsilon_det = (
             (timestep / barostat_timescale) * compressibility * pressure_deviation
         )
@@ -862,14 +860,13 @@ class StochasticCellRescalingStep[State](Propagator[State]):
 
         # Scale cell: L_new = μ·L
         # CRITICAL: Must reconstruct Cell to recompute cached volume
-        # L_new = μ·L [length]
         new_cell = cell * scaling_factor
         state = self.systems.focus(lambda x: x.data.cell).set(state, new_cell)
 
         # Scale positions: r_new = μ·r
         particle_lens = self.particles.bind(state)
         particles = particle_lens.get()
-        # μ_i: scaling factor per system [dimensionless]
+        # μ_i: scaling factor per system
         scaling_per_system = systems.set_data(scaling_factor)[particles.data.system]
 
         new_positions = particles.data.positions * scaling_per_system[..., None]
@@ -881,7 +878,8 @@ def make_csvr_npt_step[State](
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]],
     systems: Lens[State, Table[SystemId, IsMDSystemNPT]],
     derivative_computation: Propagator[State],
-    flow: Flow[State, Array],
+    flow: Flow[State, units.Length],
+    refresh_after_barostat: bool = True,
 ) -> SequentialPropagator[State]:
     r"""Create NPT integrator for isothermal-isobaric (NPT) ensemble sampling.
 
@@ -899,7 +897,7 @@ def make_csvr_npt_step[State](
         - Compute $\mathbf{F}(t+\Delta t)$ — force evaluation
         - $\mathbf{p}(t+\Delta t) = \mathbf{p}(t+\Delta t/2) + \mathbf{F}(t+\Delta t) \cdot \Delta t/2$ — half momentum step
     3. Stochastic cell rescaling (pressure control)
-    4. Recompute forces and stress after box/position scaling
+    4. Recompute forces and stress after box/position scaling, if ``refresh_after_barostat``
 
     Args:
         particles: Lens to get/set indexed particle data (momenta $\\mathbf{p}$, positions $\\mathbf{r}$,
@@ -910,6 +908,8 @@ def make_csvr_npt_step[State](
             degrees of freedom $N_{\\text{dof}}$, thermostat time constant $\\tau_T$)
         derivative_computation: Propagator to compute forces $\\mathbf{F}$ and stress tensor $\\mathbf{W}$ from state
         flow: Flow operator for position updates (handles boundary conditions)
+        refresh_after_barostat: If False, skip step 4. This is the Euler integrator of Bernetti & Bussi
+            (2020, Sec. II.4): one derivative evaluation per step, for slow barostats ($\tau_P \gg \Delta t$)
 
     Returns:
         SequentialPropagator implementing the CSVR-NPT algorithm
@@ -936,15 +936,12 @@ def make_csvr_npt_step[State](
             derivative_computation,
             MomentumStep(particles, params_half),
             StochasticCellRescalingStep(particles, systems),
-            derivative_computation,
+            # Without the refresh the next step's first half kick uses the forces from
+            # before the rescale: their error grows with |μ - 1| and the step is not
+            # time-reversible.
+            *((derivative_computation,) if refresh_after_barostat else ()),
         )
     )
-
-
-# =============================================================================
-# Gao-Fang-Wang BAOAB NPT Langevin (JCP 2016, arxiv 1601.01044)
-# Fully-flexible-cell extended-variable NPT Langevin dynamics.
-# =============================================================================
 
 
 @runtime_checkable
@@ -980,15 +977,19 @@ class IsBAOABNPTLangevinSystem(
     r"""NPT Langevin MD system row: :class:`IsBAOABNPTLangevinSystemBase` plus integrator params."""
 
 
-def _cell_velocity(cell_momentum: Array, barostat_mass: Array) -> Array:
+def _cell_velocity(
+    cell_momentum: units.Momentum, barostat_mass: units.Mass
+) -> units.Velocity:
     """Element-wise ``V_dot = p^h / M`` on the lower-triangular DOFs.
 
     Both inputs have zeros in the strict-upper triangle by construction; a
     naive division would propagate ``0/0 = NaN`` there. Mask the strict-upper
     triangle to zero.
     """
-    safe_M = jnp.where(barostat_mass != 0, barostat_mass, 1.0)
-    return jnp.tril(jnp.where(barostat_mass != 0, cell_momentum / safe_M, 0.0))
+    live = barostat_mass.value != 0
+    safe_M = units.where(live, barostat_mass, units.ones_like(barostat_mass))
+    ratio = cell_momentum / safe_M
+    return units.apply(jnp.tril, units.where(live, ratio, units.zeros_like(ratio)))
 
 
 @dataclass
@@ -1016,6 +1017,12 @@ class CellMomentumKick[State](Propagator[State]):
     [instantaneous_pressure_tensor][kups.md.observables.instantaneous_pressure_tensor]
     and includes the lattice-gradient contribution. $\chi = 1$ for the
     3D lower-triangular cell parameterisation (Appendix A, $\nu/d-1$).
+
+    Attributes:
+        particles: Lens to particle positions, momenta, masses, system index and
+            position gradients, read for the pressure tensor.
+        systems: Lens to the cell, cell momentum and NPT integrator parameters;
+            the cell momentum is updated.
     """
 
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]] = field(
@@ -1031,17 +1038,17 @@ class CellMomentumKick[State](Propagator[State]):
 
         V_inv = sys.data.cell.inverse_vectors  # lower-tri
         V_det = sys.data.cell.volume  # (n,)
-        chi_kT = _GAO_CHI * params.temperature * BOLTZMANN_CONSTANT  # (n,)
+        chi_kT = _GAO_CHI * _thermal_energy(params.temperature)  # (n,)
         P_target = params.target_pressure  # (n,)
         P_ins = instantaneous_pressure_tensor(par, sys)  # (n, 3, 3) symmetric
-        P_diff = P_ins - P_target[..., None, None] * jnp.eye(3)
+        P_diff = P_ins - P_target[..., None, None] * jnp.eye(3, dtype=P_ins.dtype)
 
         # Paper-side kick = det(h)·(P_diff @ V_inv) − χkT·V_inv.
         # kUPS-side kick = (paper kick)^T  (since kUPS p^h = paper p^h transposed).
         kick_paper = (
             V_det[..., None, None] * (P_diff @ V_inv) - chi_kT[..., None, None] * V_inv
         )
-        kick_kups = jnp.tril(jnp.swapaxes(kick_paper, -1, -2))
+        kick_kups = units.apply(jnp.tril, kick_paper.swapaxes(-1, -2))
 
         # Half time-step: this kick fires twice per BAOAB step on each side.
         dt_half = params.time_step[..., None, None] / 2
@@ -1069,6 +1076,10 @@ class CellPositionStep[State](Propagator[State]):
 
     The new cell is reconstructed as a :class:`TriclinicFrame` from the
     drifted lower-triangular vectors, which forces a fresh ``volume`` cache.
+
+    Attributes:
+        systems: Lens to the cell, cell momentum and NPT integrator parameters;
+            the cell is updated.
     """
 
     systems: Lens[State, Table[SystemId, IsBAOABNPTLangevinSystem]] = field(static=True)
@@ -1100,6 +1111,10 @@ class CellStochasticStep[State](Propagator[State]):
 
     with $R_{\alpha\beta} \sim \mathcal{N}(0, 1)$. Noise is masked to the
     lower triangle so strict-upper components of $p^h$ remain zero.
+
+    Attributes:
+        systems: Lens to the cell momentum and NPT integrator parameters
+            ($\Delta t$, $T$, $M$, $\gamma$); the cell momentum is updated.
     """
 
     systems: Lens[State, Table[SystemId, IsBAOABNPTLangevinSystem]] = field(static=True)
@@ -1109,12 +1124,14 @@ class CellStochasticStep[State](Propagator[State]):
         params = sys.data.integrator_params
         gamma = params.barostat_friction
         M = params.barostat_mass
-        kT = params.temperature * BOLTZMANN_CONSTANT
+        kT = _thermal_energy(params.temperature)
         dt = params.time_step
         damp = jnp.exp(-gamma * dt[..., None, None])
-        noise_amp = jnp.sqrt(M * kT[..., None, None] * (1.0 - damp**2))
+        noise_amp = units.sqrt(M * kT[..., None, None] * (1.0 - damp**2))
         R = jnp.tril(jax.random.normal(key, M.shape, dtype=M.dtype))
-        new_cell_momentum = jnp.tril(damp * sys.data.cell_momentum + noise_amp * R)
+        new_cell_momentum = units.apply(
+            jnp.tril, damp * sys.data.cell_momentum + noise_amp * R
+        )
         return self.systems.focus(lambda x: x.data.cell_momentum).set(
             state, new_cell_momentum
         )
@@ -1132,6 +1149,10 @@ class CoupledMomentumStep[State](Propagator[State]):
 
     Half time-step: the BAOAB palindrome calls this kick four times per
     full step, each at $\Delta t / 2$.
+
+    Attributes:
+        particles: Lens to particle forces and momenta; the momenta are updated.
+        systems: Lens to the cell, cell momentum and NPT integrator parameters.
     """
 
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]] = field(
@@ -1169,6 +1190,11 @@ class CoupledPositionStep[State](Propagator[State]):
 
     Half time-step: the BAOAB palindrome calls this drift four times per
     full step, each at $\Delta t / 2$.
+
+    Attributes:
+        particles: Lens to particle positions, momenta and masses; the positions
+            are updated.
+        systems: Lens to the cell, cell momentum and NPT integrator parameters.
     """
 
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]] = field(
@@ -1186,7 +1212,7 @@ class CoupledPositionStep[State](Propagator[State]):
         M_pos = sys.data.cell.inverse_vectors @ V_dot  # lower-tri
         v = par.data.momenta / par.data.masses[..., None]
         new_positions = solve_affine_ode(
-            jnp.swapaxes(M_pos, -1, -2),  # column-form A = Mᵀ (upper-tri)
+            M_pos.swapaxes(-1, -2),  # column-form A = Mᵀ (upper-tri)
             v,
             par.data.positions,
             params.time_step / 2,
@@ -1202,6 +1228,11 @@ class WrapStep[State](Propagator[State]):
     Standalone version of :class:`WrapFlow` for use at the end of a coupled
     integration step where the per-A-step wrap would break the analytic
     affine-ODE solution.
+
+    Attributes:
+        particles: Lens to particle positions and system assignment; the positions
+            are updated.
+        systems: View to the per-system periodic cell.
     """
 
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]] = field(
@@ -1224,41 +1255,21 @@ def make_baoab_npt_langevin_step[State](
     particles: Lens[State, Table[ParticleId, _BarostatParticleData]],
     systems: Lens[State, Table[SystemId, IsBAOABNPTLangevinSystem]],
     derivative_computation: Propagator[State],
-    flow: Flow[State, Array],
+    flow: Flow[State, units.Length],
 ) -> SequentialPropagator[State]:
     r"""Create the fully-flexible-cell BAOAB NPT Langevin integrator.
 
-    Implements the Trotter-split scheme of Gao, Fang & Wang
-    (*Sampling the isothermal-isobaric ensemble by Langevin dynamics*,
-    arxiv 1601.01044, JCP 2016). Each step is a palindrome of 12
-    sub-operators around a single OU pair, with one force/stress
-    evaluation per step:
+    Trotter splitting of Gao, Fang & Wang (2016), a palindrome around one OU
+    pair with one force/stress evaluation per step:
 
     ``B^h ▸ B ▸ A^h ▸ A ▸ O^h ▸ O ▸ A ▸ A^h ▸ wrap ▸ F ▸ B ▸ B^h``
 
-    Algorithm (paper §III lines 2–13):
-
-    1. **B^h** ($\Delta t/2$): kick cell-momentum by the pressure deviation.
-    2. **B** ($\Delta t/2$): coupled atom-momentum kick, $\dot p = F - h^{-T}\dot h^{T} p$.
-    3. **A^h** ($\Delta t/2$): drift the cell matrix only.
-    4. **A** ($\Delta t/2$): coupled atom-position drift, $\dot r = p/m + \dot h h^{-1} r$.
-    5. **O^h** ($\Delta t$): exact OU thermostat on cell-momentum.
-    6. **O** ($\Delta t$): exact OU thermostat on atom-momentum (reuses
-       :class:`StochasticStep`).
-    7. **A** ($\Delta t/2$): repeat.
-    8. **A^h** ($\Delta t/2$): repeat.
-    9. **wrap**: single periodic wrap of all positions.
-    10. **F**: recompute forces and cell-gradients at the wrapped coordinates
-        retained in the state.
-    11. **B** ($\Delta t/2$): repeat.
-    12. **B^h** ($\Delta t/2$): repeat.
-
-    The atom-side OU step is the existing :class:`StochasticStep`
-    (unchanged); only the cell-side machinery is new.
-
-    The ``flow`` argument is unused (kept for signature compatibility with
-    the other ``make_*_step`` factories); periodic wrapping is handled
-    in-step by a single :class:`WrapStep` just before the force evaluation.
+    ``B^h`` kicks the cell momentum by the pressure deviation, ``B`` kicks atom
+    momenta with $\dot p = F - h^{-T}\dot h^{T} p$, ``A^h`` drifts the cell,
+    ``A`` drifts positions with $\dot r = p/m + \dot h h^{-1} r$, and ``O^h`` /
+    ``O`` are exact OU thermostats on cell and atom momenta. ``B``/``A`` steps
+    take $\Delta t/2$, ``O`` steps $\Delta t$. Positions are wrapped once
+    before the force evaluation.
 
     Args:
         particles: Lens onto the per-particle table (momenta, positions,
@@ -1268,15 +1279,13 @@ def make_baoab_npt_langevin_step[State](
             integrator-params bundle (:class:`BAOABNPTLangevinParams`).
         derivative_computation: Propagator that updates ``position_gradients``
             and ``cell_gradients`` from the current state.
-        flow: Unused — present only for API parity with sibling factories.
+        flow: Unused; accepted for parity with the other ``make_*_step`` factories.
 
     Returns:
         :class:`SequentialPropagator` implementing the Gao–Fang–Wang scheme.
 
     References:
-        Gao, X., Fang, J., & Wang, H. (2016). Sampling the
-        isothermal-isobaric ensemble by Langevin dynamics.
-        J. Chem. Phys., 144, 124113. arxiv 1601.01044.
+        Gao, Fang & Wang, *J. Chem. Phys.* **144**, 124113 (2016). arXiv:1601.01044.
     """
     del flow  # Wrapping is handled by an explicit WrapStep.
 

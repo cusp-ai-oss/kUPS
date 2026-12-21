@@ -30,6 +30,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.data import Table
 from kups.core.data.index import Index
 from kups.core.lens import Lens, View, bind, const_lens
@@ -42,9 +43,6 @@ from kups.core.typing import (
 )
 from kups.core.utils.jax import dataclass, field, tree_map
 from kups.core.utils.kahan import KahanSummand
-
-type Energy = Array
-"""Type alias for energy arrays, typically shape (n_systems,)."""
 
 
 @dataclass
@@ -77,7 +75,8 @@ def empty_patch_idx_view(
 ) -> PotentialOut[EmptyType, EmptyType]:
     """Default patch index view covering all systems with no gradient/Hessian outputs."""
     system_keys = state.particles.data.system.keys
-    return PotentialOut(Index.new(system_keys), EMPTY, EMPTY)  # type: ignore
+    # pyrefly: ignore[bad-argument-type]
+    return PotentialOut(Index.new(system_keys), EMPTY, EMPTY)
 
 
 @dataclass
@@ -104,7 +103,7 @@ class PotentialOut[Gradients, Hessians]:
         ```python
         # Simple potential output with position gradients only
         out = PotentialOut(
-            total_energies=jnp.array([10.5, 12.3]),  # 2 systems
+            total_energies=jnp.array([10.5, 12.3]) * u.eV,  # 2 systems
             gradients={"positions": force_array},     # Forces on particles
             hessians=EMPTY                            # No Hessians computed
         )
@@ -114,7 +113,7 @@ class PotentialOut[Gradients, Hessians]:
         ```
     """
 
-    total_energies: Table[SystemId, Energy]
+    total_energies: Table[SystemId, units.Energy]
     gradients: Gradients
     hessians: Hessians
 
@@ -129,13 +128,19 @@ class PotentialOut[Gradients, Hessians]:
         return jax.tree.map(jnp.subtract, self, other)
 
     def __mul__(self, other: float) -> PotentialOut[Gradients, Hessians]:
-        return jax.tree.map(lambda x: other * x, self)
+        def scale(x: Array) -> Array:
+            return other * x
+
+        return jax.tree.map(scale, self)
 
     def __rmul__(self, other: float) -> PotentialOut[Gradients, Hessians]:
-        return jax.tree.map(lambda x: other * x, self)
+        def scale(x: Array) -> Array:
+            return other * x
+
+        return jax.tree.map(scale, self)
 
     @property
-    def as_tuple(self) -> tuple[Table[SystemId, Energy], Gradients, Hessians]:
+    def as_tuple(self) -> tuple[Table[SystemId, units.Energy], Gradients, Hessians]:
         """Convert to tuple form (energies, gradients, hessians).
 
         Returns:
@@ -147,12 +152,10 @@ class PotentialOut[Gradients, Hessians]:
 type PotentialResult[State, Gradients, Hessians] = WithPatch[
     PotentialOut[Gradients, Hessians], Patch[State]
 ]
-"""Potential output paired with the patch that commits it to the state."""
 
 type CompensatedPotentialResult[State, Gradients, Hessians] = WithPatch[
     KahanSummand[PotentialOut[Gradients, Hessians]], Patch[State]
 ]
-"""Potential output as an accumulator carrying the compensation of its total."""
 
 
 class Potential[
@@ -164,48 +167,23 @@ class Potential[
     """Protocol for potential energy functions.
 
     A potential computes energy, gradients, and optionally Hessians for a given
-    simulation state. Potentials can optionally accept a state patch describing
-    recent changes, enabling efficient incremental updates.
+    simulation state. An optional patch describing recent changes lets it update
+    incrementally, e.g. recompute only moved particles in Monte Carlo or reuse
+    neighbor lists in molecular dynamics.
+
+    Small incremental changes accumulated onto a large cached total lose
+    low-order bits in single precision. Potentials therefore keep a
+    [KahanSummand][kups.core.utils.kahan.KahanSummand] and expose its
+    compensation via ``include_compensate=True``; differencing two compensated
+    totals with
+    [KahanSummand.difference][kups.core.utils.kahan.KahanSummand.difference]
+    recovers the energy change exactly, as Monte Carlo acceptance needs.
 
     Type Parameters:
         State: Simulation state type
         Gradients: Structure of first derivatives
         Hessians: Structure of second derivatives (subset of gradients)
         StatePatch: Type of state modification patches
-
-    The `patch` argument enables incremental computation:
-        - Monte Carlo: Only recompute for moved particles
-        - Molecular dynamics: Reuse neighbor lists
-        - General: Avoid redundant calculations
-
-    Incremental updates accumulate small energy changes onto a large cached total,
-    which loses low-order bits in single precision. Potentials therefore keep a
-    [KahanSummand][kups.core.utils.kahan.KahanSummand] internally and expose its
-    compensation via ``include_compensate=True``. Differencing two compensated
-    totals (see
-    [KahanSummand.difference][kups.core.utils.kahan.KahanSummand.difference])
-    recovers the energy change exactly, which matters for Monte Carlo acceptance
-    where the change is far smaller than the total.
-
-    Example:
-        ```python
-        class LennardJonesPotential:
-            def __call__(self, state, patch=None, *, include_compensate=False):
-                # Compute LJ energy and forces
-                energy = compute_lj_energy(state.positions)
-                forces = compute_lj_forces(state.positions)
-
-                out = PotentialOut(energy, {"positions": forces}, EMPTY)
-                if include_compensate:
-                    out = KahanSummand.init(out)  # Nothing accumulated, so zero
-                return WithPatch(out, IdPatch())  # No state caching needed
-
-        # Use in simulation
-        potential = LennardJonesPotential()
-        result = potential(state)
-        energy = result.data.total_energies
-        forces = result.data.gradients.positions
-        ```
     """
 
     @overload
@@ -536,9 +514,12 @@ class CachedPotential[State, Gradients, Hessians, StatePatch: Patch[Any]](
                 "patch_idx_view must be provided for multi-system potentials"
             )
             sys_keys = summand.value.total_energies.keys
-            patch_idx = tree_map(
-                lambda x: Index(sys_keys, jnp.zeros(x.shape, dtype=int)), summand.value
-            )
+
+            def zero_index(x: units.Measured) -> Index[SystemId]:
+                return Index(sys_keys, jnp.zeros(x.shape, dtype=int))
+
+            # Stop at each quantity so it gets one Index, not one per magnitude leaf.
+            patch_idx = tree_map(zero_index, summand.value, is_leaf=units.is_leaf)
         patches: list[Patch[State]] = [
             result.patch,
             IndexLensPatch(summand.value, patch_idx, self.cache),
@@ -561,7 +542,7 @@ class CachedPotential[State, Gradients, Hessians, StatePatch: Patch[Any]](
             state: Simulation state containing cached values
 
         Returns:
-            Previously computed and cached potential output. The compensation is
+            The cached potential output. The compensation is
             the one accumulated up to that point, or zero when no
             ``compensate_cache`` is configured.
         """
@@ -572,6 +553,8 @@ class CachedPotential[State, Gradients, Hessians, StatePatch: Patch[Any]](
 
 
 class LinearMappedPotentialInput[State, InGrad, InHess](NamedTuple):
+    """Input of a :class:`LinearMappedPotential` mapping: the state and the wrapped output."""
+
     state: State
     potential_out: PotentialOut[InGrad, InHess]
 
@@ -598,8 +581,8 @@ class LinearMappedPotential[
 
     Attributes:
         potential: Base potential to wrap
-        gradient_map: Function to transform gradients from InGrad to OutGrad
-        hessian_map: Function to transform hessians from InHess to OutHess
+        mapping: Linear map from the state and the wrapped output to the new
+            output; applied to the sum and the compensation separately.
 
     Example:
         ```python
@@ -713,7 +696,4 @@ class PotentialAsPropagator[State, Gradients, Hessians, StatePatch: Patch[Any]](
         del key
         out = self.potential(state)
         energies = out.data.total_energies
-        patch_result = out.patch(
-            state, energies.set_data(jnp.ones(len(energies), dtype=bool))
-        )
-        return patch_result
+        return out.patch(state, energies.set_data(jnp.ones(len(energies), dtype=bool)))

@@ -16,9 +16,15 @@ updates with constant parameters, the cache is read from a conventional
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
+from kups.core import units
 from kups.core.cell import Periodic3D
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import Lens, const_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
@@ -41,11 +47,6 @@ from kups.potential.classical.ewald import (
     IsChargedTemplate,
     IsEwaldPointData,
     make_ewald_potential,
-)
-from kups.potential.common.geometry import (
-    Geometry,
-    PositionsAndCell,
-    position_and_cell_idx_view,
 )
 from kups.potential.common.graph import POINTCLOUD_GEOMETRY, IsParticleProbe
 from kups.potential.common.rigid_body_composition import RigidBodyComposition
@@ -94,13 +95,13 @@ def make_ewald_from_state[State](
     probe: None = None,
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     include_exclusion_mask: bool = False,
     composition: RigidBodyComposition[State, IsChargedTemplate] | None = None,
     neighborlist_factory: NeighborListFactory[
         IsEwaldState[MaybeCached[EwaldParameters, Any]]
     ] = ...,
-) -> EwaldPotential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> EwaldPotential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -125,19 +126,25 @@ def make_ewald_from_state[State, P: Patch[Any]](
     state: Lens[
         State,
         IsEwaldState[
-            HasCache[EwaldParameters, EwaldCache[PositionsAndCell, EmptyType]]
+            HasCache[
+                EwaldParameters, EwaldCache[PositionsAndCell[units.Force], EmptyType]
+            ]
         ],
     ],
     probe: Probe[State, P, IsParticleProbe[IsEwaldPointData]],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     include_exclusion_mask: bool = False,
     composition: RigidBodyComposition[State, IsChargedTemplate] | None = None,
     neighborlist_factory: NeighborListFactory[
-        IsEwaldState[HasCache[EwaldParameters, EwaldCache[PositionsAndCell, EmptyType]]]
+        IsEwaldState[
+            HasCache[
+                EwaldParameters, EwaldCache[PositionsAndCell[units.Force], EmptyType]
+            ]
+        ]
     ] = ...,
-) -> EwaldPotential[State, PositionsAndCell, EmptyType, P]: ...
+) -> EwaldPotential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
 @overload
@@ -159,11 +166,11 @@ def make_ewald_from_state[State](
     probe: None = None,
     *,
     parameters: EwaldParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     include_exclusion_mask: bool = False,
     composition: RigidBodyComposition[State, IsChargedTemplate] | None = None,
     neighborlist_factory: NeighborListFactory[IsEwaldGraphState] = ...,
-) -> EwaldPotential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> EwaldPotential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -184,22 +191,23 @@ def make_ewald_from_state[State, P: Patch[Any]](
 @overload
 def make_ewald_from_state[State, P: Patch[Any]](
     state: Lens[
-        State, IsCachedEwaldGraphState[EwaldCache[PositionsAndCell, EmptyType]]
+        State,
+        IsCachedEwaldGraphState[EwaldCache[PositionsAndCell[units.Force], EmptyType]],
     ],
     probe: Probe[State, P, IsParticleProbe[IsEwaldPointData]],
     *,
     parameters: EwaldParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     include_exclusion_mask: bool = False,
     composition: RigidBodyComposition[State, IsChargedTemplate] | None = None,
     neighborlist_factory: NeighborListFactory[
-        IsCachedEwaldGraphState[EwaldCache[PositionsAndCell, EmptyType]]
+        IsCachedEwaldGraphState[EwaldCache[PositionsAndCell[units.Force], EmptyType]]
     ] = ...,
-) -> EwaldPotential[State, PositionsAndCell, EmptyType, P]: ...
+) -> EwaldPotential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
-def make_ewald_from_state(
-    state: Any,
+def make_ewald_from_state[State](
+    state: Lens[State, IsEwaldGraphState],
     probe: Any = None,
     *,
     parameters: EwaldParameters | None = None,
@@ -232,20 +240,23 @@ def make_ewald_from_state(
             correction term in the returned potential.
         composition: Optional rigid-body templates and counts for
             energy-only self and exclusion terms.
+        neighborlist_factory: Builds the neighbor list from the sub-state and cutoff.
 
     Returns:
         An ``EwaldPotential`` combining short-range, long-range,
         self-energy, and (optionally) exclusion-correction terms.
     """
     gradient_lens: Any = EMPTY_LENS
-    patch_idx_view = empty_patch_idx_view
+    patch_idx_view: Any = empty_patch_idx_view
     if gradient is not None:
         gradient_lens = POINTCLOUD_GEOMETRY.nest(gradient)
         patch_idx_view = position_and_cell_idx_view
+    param_state = cast(Lens[State, IsEwaldState[Any]], state)
+    cache_state = cast(Lens[State, IsCachedEwaldGraphState[Any]], state)
     if parameters is not None:
         param_view = const_lens(parameters)
     else:
-        param_view = state.focus(
+        param_view = param_state.focus(
             lambda x: (
                 x.ewald_parameters.data
                 if isinstance(x.ewald_parameters, HasCache)
@@ -255,12 +266,12 @@ def make_ewald_from_state(
     cache_view = None
     if probe is not None:
         if parameters is None:
-            param_view = state.focus(lambda x: x.ewald_parameters.data)
-            cache_view = state.focus(lambda x: x.ewald_parameters.cache)
+            param_view = param_state.focus(lambda x: x.ewald_parameters.data)
+            cache_view = param_state.focus(lambda x: x.ewald_parameters.cache)
         else:
-            cache_view = state.focus(lambda x: x.ewald_cache)
+            cache_view = cache_state.focus(lambda x: x.ewald_cache)
 
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
+    def neighborlist_view(s: State) -> NeighborList[Literal[2]]:
         return neighborlist_factory(state(s), param_view(s).cutoff)
 
     return make_ewald_potential(

@@ -15,9 +15,11 @@ lens and the state need not carry a model field.
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
+from kups.core.geometry import Geometry, PositionsAndCell
 from kups.core.lens import Lens, const_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
@@ -29,7 +31,6 @@ from kups.core.neighborlist import (
 from kups.core.patch import Patch
 from kups.core.potential import EmptyType, Potential
 from kups.core.typing import HasCell, IsState
-from kups.potential.common.geometry import Geometry, PositionsAndCell
 from kups.potential.mliap.torch.interface import (
     IsTorchMliapParticles,
     TorchMliap,
@@ -57,9 +58,9 @@ def make_torch_mliap_from_state[State, Focus: IsTorchMliapState](
     state: Lens[State, Focus],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Focus] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -67,16 +68,16 @@ def make_torch_mliap_from_state[State, Focus: IsTorchMliapGraphState](
     state: Lens[State, Focus],
     *,
     parameters: TorchMliap,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Focus] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
-def make_torch_mliap_from_state(
-    state: Any,
+def make_torch_mliap_from_state[State](
+    state: Lens[State, IsTorchMliapGraphState],
     *,
     parameters: TorchMliap | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Any] = AdaptiveNeighborList.from_state,
 ) -> Any:
     """Create a torch MLFF potential from a typed state.
@@ -98,9 +99,10 @@ def make_torch_mliap_from_state(
     if parameters is not None:
         model_view = const_lens(parameters)
     else:
-        model_view = state.focus(lambda x: x.torch_mliap_model)
+        model_state = cast(Lens[State, IsTorchMliapState], state)
+        model_view = model_state.focus(lambda x: x.torch_mliap_model)
 
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
+    def neighborlist_view(s: State) -> NeighborList[Literal[2]]:
         return neighborlist_factory(state(s), model_view(s).cutoff)
 
     particles_view = state.focus(lambda x: x.particles)

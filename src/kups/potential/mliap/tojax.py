@@ -17,16 +17,18 @@ import jax
 import jax.numpy as jnp
 from jax import Array, export
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Table
-from kups.core.lens import Lens, View
+from kups.core.lens import Lens, View, const_lens
 from kups.core.neighborlist import (
     NeighborList,
     NeighborListPoints,
 )
 from kups.core.patch import IdPatch, Patch, WithPatch
-from kups.core.potential import Energy, PotentialOut
+from kups.core.potential import PotentialOut
 from kups.core.typing import HasAtomicNumbers, HasCell, ParticleId, SystemId
+from kups.core.units import catalog as u
 from kups.core.utils.jax import dataclass, field, sequential_vmap_with_vjp
 from kups.core.utils.kahan import KahanSummand
 from kups.core.utils.msgpack import deserialize as msgpack_deserialize
@@ -39,7 +41,10 @@ from kups.potential.common.graph import (
 
 
 class AtomGraphInput(TypedDict):
-    """Typed dictionary for jaxified model graph input."""
+    """Typed dictionary for jaxified model graph input.
+
+    Positions and cells are magnitudes in Å; the model returns energies in eV.
+    """
 
     pos: Array  # (N, 3)
     atomic_numbers: Array  # (N,)
@@ -58,7 +63,8 @@ class EnergyFn(Protocol):
     def call(self, params: list[Array], data: AtomGraphInput) -> Array: ...
 
 
-class IsTojaxedParticles(NeighborListPoints, HasAtomicNumbers, Protocol): ...
+class IsTojaxedParticles(NeighborListPoints, HasAtomicNumbers, Protocol):
+    """Particle data a tojaxed MLIAP reads: neighbor-list points and atomic numbers."""
 
 
 @dataclass
@@ -66,12 +72,12 @@ class TojaxedMliap:
     """Jaxified model container.
 
     Attributes:
-        cutoff: Model cutoff radius [Angstrom].
+        cutoff: Model cutoff radius.
         params: Model parameters as a list of arrays.
         model: Exported JAX model.
     """
 
-    cutoff: Table[SystemId, Array]
+    cutoff: Table[SystemId, units.Length]
     params: list[Array]
     model: export.Exported = field(static=True)
 
@@ -90,13 +96,14 @@ class TojaxedMliap:
         """
         with zipfile.ZipFile(zip_file, "r") as zf:
             with zf.open("model.jax") as f:
-                model = export.deserialize(f.read())  # type: ignore
+                # pyrefly: ignore[bad-argument-type]
+                model = export.deserialize(f.read())
             with zf.open("metadata.json") as f:
                 cutoff = json.loads(f.read().decode())["cutoff"]
             with zf.open("params.msgpack") as f:
                 params = list(msgpack_deserialize(f.read()))
         return TojaxedMliap(
-            cutoff=Table((SystemId(0),), jnp.array([cutoff], float)),
+            cutoff=Table((SystemId(0),), jnp.array([cutoff], float) * u.angstrom),
             params=params,
             model=model,
         )
@@ -106,10 +113,14 @@ class TojaxedMliap:
         args = (self.params, input)
         kwargs: dict[str, Any] = {}
         leafes = self.model.in_tree.flatten_up_to((args, kwargs))
+
+        def aval_dtype(x: jax.core.ShapedArray) -> jnp.dtype:
+            return x.dtype
+
         leafes = jax.tree.map(
             jax.lax.convert_element_type,
             leafes,
-            jax.tree.map(lambda x: x.dtype, list(self.model.in_avals)),
+            jax.tree.map(aval_dtype, list(self.model.in_avals)),
         )
         args, kwargs = self.model.in_tree.unflatten(leafes)
         return self.model.call(*args, **kwargs)
@@ -122,10 +133,11 @@ type JaxifiedInput = GraphPotentialInput[
 
 def tojaxed_energy(
     inp: JaxifiedInput,
-) -> WithPatch[Table[SystemId, Energy], IdPatch[Any]]:
+) -> WithPatch[Table[SystemId, units.Energy], IdPatch[Any]]:
     """Compute energy using a jaxified model.
 
-    Prepares graph data and calls the exported model.
+    Prepares graph data and calls the exported model, which runs in its own
+    precision; energies come back in the dtype of the positions.
 
     Args:
         inp: Graph potential input containing the jaxified model and graph data.
@@ -138,7 +150,7 @@ def tojaxed_energy(
     n_sys = graph.systems.data.cell.vectors.shape[0] + 1
 
     positions = jnp.pad(
-        graph.particles.data.positions,
+        graph.particles.data.positions.to(u.angstrom),
         ((0, 1), (0, 0)),
         constant_values=0,
     )
@@ -152,7 +164,7 @@ def tojaxed_energy(
         (0, 1),
         constant_values=graph.particles.data.system.num_labels,
     )
-    cell = graph.systems.data.cell.vectors
+    cell = graph.systems.data.cell.vectors.to(u.angstrom)
     cell = jnp.concatenate([cell, jnp.zeros((1, 3, 3))], axis=0)
 
     edge_indices = graph.edges.indices.indices_in(graph.particles.keys)
@@ -168,7 +180,8 @@ def tojaxed_energy(
         charge=jnp.zeros(n_sys),
         spin=jnp.zeros(n_sys),
     )
-    energy = sequential_vmap_with_vjp(inp.parameters.call)(input_dict)
+    energy = sequential_vmap_with_vjp(inp.parameters.call)(input_dict) * u.eV
+    energy = energy.astype(graph.particles.data.positions.dtype)
     return WithPatch(
         graph.systems.set_data(energy[:-1]), IdPatch[Any]()
     )  # Remove padding
@@ -202,7 +215,7 @@ def make_tojaxed_potential[State, Gradients, Hessians](
     Returns:
         Jaxified potential.
     """
-    model_view = (lambda _: model) if isinstance(model, TojaxedMliap) else model
+    model_view = const_lens(model) if isinstance(model, TojaxedMliap) else model
     radius_graph_fn = GraphConstructor(
         particles=particles_view,
         systems=systems_view,

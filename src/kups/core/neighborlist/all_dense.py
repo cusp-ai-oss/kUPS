@@ -9,8 +9,8 @@ import logging
 from typing import Literal, Protocol, overload
 
 import jax.numpy as jnp
-from jax import Array
 
+from kups.core import units
 from kups.core.capacity import Capacity, LensCapacity
 from kups.core.data import Index, Table
 from kups.core.lens import Lens, lens
@@ -23,6 +23,7 @@ from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.neighborlist.types import (
     CandidateBatch,
+    FractionalPoints,
     IsNeighborListState,
     NeighborListPoints,
     NeighborListSystems,
@@ -42,8 +43,8 @@ class IsAllDenseNeighborListParams(Protocol):
 
 
 def _all_subselect(
-    keys: Table[ParticleId, NeighborListPoints],
-    queries: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> Candidates:
     key_indices, queried_keys = jnp.indices((len(keys), len(queries))).reshape(2, -1)
@@ -55,9 +56,15 @@ def _all_subselect(
 
 @dataclass
 class AllDenseSelector:
-    """Selector that emits every ``(i, j)`` pair across all systems."""
+    """Selector that emits every ``(i, j)`` pair across all systems.
 
-    cutoffs: Table[SystemId, Array]
+    Attributes:
+        cutoffs: Cutoff distance per system.
+        max_image_candidates: Buffer size for candidate pairs after replication
+            over periodic images.
+    """
+
+    cutoffs: Table[SystemId, units.Length]
     max_image_candidates: Capacity[int]
 
     def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
@@ -107,14 +114,14 @@ class AllDenseNearestNeighborList:
 
     avg_edges: Capacity[int]
     avg_image_candidates: Capacity[int]
-    cutoffs: Table[SystemId, Array]
+    cutoffs: Table[SystemId, units.Length]
 
     @classmethod
     def new[S](
         cls,
         state: S,
         lens: Lens[S, IsAllDenseNeighborListParams],
-        cutoffs: Table[SystemId, Array],
+        cutoffs: Table[SystemId, units.Length],
     ) -> AllDenseNearestNeighborList:
         params = lens.get(state)
         return AllDenseNearestNeighborList(
@@ -130,7 +137,7 @@ class AllDenseNearestNeighborList:
     def from_state(
         cls,
         state: IsNeighborListState[IsAllDenseNeighborListParams],
-        cutoffs: Table[SystemId, Array],
+        cutoffs: Table[SystemId, units.Length],
     ) -> AllDenseNearestNeighborList:
         return cls.new(state, lens(lambda s: s.neighborlist_params), cutoffs)
 

@@ -25,6 +25,7 @@ from typing import Literal, Protocol, overload, runtime_checkable
 
 from jax import Array
 
+from kups.core import units
 from kups.core.capacity import Capacity
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index, Table
@@ -48,10 +49,30 @@ class NeighborListPoints(
     HasInclusionIndex,
     HasExclusionIndex,
     Protocol,
-): ...
+):
+    """Particle data a neighbor list is called with, in real-space positions."""
 
 
-class NeighborListSystems(HasCell[AnyPeriodicity], Protocol): ...
+class FractionalPoints(
+    HasSystemIndex,
+    HasInclusionIndex,
+    HasExclusionIndex,
+    Protocol,
+):
+    """Particle data inside a pipeline, in fractional positions.
+
+    [`_prepare`][kups.core.neighborlist.pipeline._prepare] converts the
+    real-space positions a neighbor list is called with into cell-relative
+    coordinates, so every phase behind it -- selector, masks, compactor,
+    postprocessors -- reads dimensionless positions.
+    """
+
+    @property
+    def positions(self) -> Array: ...
+
+
+class NeighborListSystems(HasCell[AnyPeriodicity], Protocol):
+    """System data a neighbor list reads: the unit cell."""
 
 
 class NeighborList[D: int](Protocol):
@@ -161,10 +182,10 @@ class PipelineContext:
             self-graph or bipartite query.
     """
 
-    keys: Table[ParticleId, NeighborListPoints]
-    queries: Table[ParticleId, NeighborListPoints] | None
+    keys: Table[ParticleId, FractionalPoints]
+    queries: Table[ParticleId, FractionalPoints] | None  # noqa: KUP002
     systems: Table[SystemId, NeighborListSystems]
-    queried_keys: Index[ParticleId] | None
+    queried_keys: Index[ParticleId] | None  # noqa: KUP002
 
     @skip_post_init_if_disabled
     def __post_init__(self) -> None:
@@ -183,12 +204,12 @@ class PipelineContext:
         return tuple(sorted(self.keys.keys + self.queries.keys))
 
     @property
-    def edge_query_table(self) -> Table[ParticleId, NeighborListPoints]:
+    def edge_query_table(self) -> Table[ParticleId, FractionalPoints]:
         """Table holding the second endpoint of each pair."""
         return self.queries if self.queries is not None else self.keys
 
     @property
-    def query_table(self) -> Table[ParticleId, NeighborListPoints]:
+    def query_table(self) -> Table[ParticleId, FractionalPoints]:
         """Table used to enumerate query candidates.
 
         ``queries`` is reserved for true bipartite calls. ``queried_keys``
@@ -203,7 +224,7 @@ class PipelineContext:
 
     def endpoints[D: int](
         self, batch: CandidateBatch[D]
-    ) -> tuple[NeighborListPoints, NeighborListPoints]:
+    ) -> tuple[FractionalPoints, FractionalPoints]:
         """Key and query rows of each candidate pair."""
         query = self.edge_query_table
         return (
@@ -232,7 +253,7 @@ class SelectableNeighborList[D: int](NeighborList[D], Protocol):
     """
 
     @property
-    def cutoffs(self) -> Table[SystemId, Array]: ...
+    def cutoffs(self) -> Table[SystemId, units.Length]: ...
 
     @property
     def avg_edges(self) -> Capacity[int]: ...
@@ -311,7 +332,7 @@ class NeighborListFactory[State](Protocol):
     def __call__(
         self,
         state: State,
-        cutoffs: Table[SystemId, Array],
+        cutoffs: Table[SystemId, units.Length],
     ) -> NeighborList[Literal[2]]: ...
 
 

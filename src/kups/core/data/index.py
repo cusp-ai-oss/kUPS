@@ -1,19 +1,20 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""``Index``, the foreign-key column that references a set of unique keys."""
+
 from __future__ import annotations
 
+import itertools
 from collections import defaultdict
+from collections.abc import Callable, Generator, Sequence
 from functools import cached_property, lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
-    Generator,
     Literal,
     Protocol,
     Self,
-    Sequence,
     overload,
     override,
 )
@@ -23,8 +24,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from kups.core import units
 from kups.core.capacity import Capacity
 from kups.core.lens import bind
+from kups.core.units import E_A, E_K, E_KG, E_M, E_S
 from kups.core.utils.jax import (
     ScatterArgs,
     dataclass,
@@ -45,11 +48,15 @@ if TYPE_CHECKING:
 
 
 class SupportsDunderLT(Protocol):
-    def __lt__(self, other: Any, /) -> bool: ...
+    """Type that supports ``<`` comparison."""
+
+    def __lt__(self, other: Any, /) -> bool: ...  # noqa: ANN401
 
 
 class SupportsDunderGT(Protocol):
-    def __gt__(self, other: Any, /) -> bool: ...
+    """Type that supports ``>`` comparison."""
+
+    def __gt__(self, other: Any, /) -> bool: ...  # noqa: ANN401
 
 
 type SupportsSorting = SupportsDunderLT | SupportsDunderGT
@@ -94,7 +101,13 @@ class Index[Key: SupportsSorting]:
 
     @property
     def raw_indices(self) -> Array:
-        """Raw integer positions into ``keys``, for numeric kernels only."""
+        """Raw integer positions into ``keys``, for numeric kernels only.
+
+        Elsewhere, go through the ``Index`` API instead: ``valid_mask``,
+        ``apply_mask``, ``indices_in``, ``isin``, ``sum_over``/``max_over``,
+        ``counts`` and ``Table[index]`` gathers. Out-of-range positions equal
+        ``len(keys)``, never a negative number.
+        """
         return self._indices
 
     def with_raw_indices(self, indices: Array) -> Index[Key]:
@@ -118,7 +131,7 @@ class Index[Key: SupportsSorting]:
         return self._indices.ndim
 
     @property
-    def T(self) -> "Index[Key]":
+    def T(self) -> Index[Key]:
         return self.transpose()
 
     @property
@@ -154,6 +167,7 @@ class Index[Key: SupportsSorting]:
             data: Input keys (any shape supported by ``np.asarray``).
             max_count: Optional upper bound on occurrences per key.
                 If provided, validated against the actual data.
+            label: Wraps each raw key in a typed key (e.g. ``ParticleId``).
 
         Returns:
             A new ``Index`` with deduplicated sorted keys and
@@ -262,7 +276,7 @@ class Index[Key: SupportsSorting]:
         """Number of elements along the first axis."""
         return len(self._indices)
 
-    def __getitem__(self, item: Any) -> Index[Key]:
+    def __getitem__(self, item: Any) -> Index[Key]:  # noqa: ANN401
         """Index into the underlying integer array, preserving keys."""
         return self._forward_to_data("__getitem__", item)
 
@@ -279,11 +293,11 @@ class Index[Key: SupportsSorting]:
         """Flatten to 1-D, preserving keys."""
         return self._forward_to_data("ravel")
 
-    def reshape(self, *args: Any, **kwargs: Any) -> Index[Key]:
+    def reshape(self, *args: Any, **kwargs: Any) -> Index[Key]:  # noqa: ANN401
         """Reshape the index array, preserving keys."""
         return self._forward_to_data("reshape", *args, **kwargs)
 
-    def _forward_to_data(self, name: str, *args: Any, **kwargs: Any) -> Index[Key]:
+    def _forward_to_data(self, name: str, *args: Any, **kwargs: Any) -> Index[Key]:  # noqa: ANN401
         return Index(
             self.keys,
             getattr(self._indices, name)(*args, **kwargs),
@@ -432,7 +446,7 @@ class Index[Key: SupportsSorting]:
         # Prefix or suffix vocabularies, e.g. the sides of a bipartite query.
         if (off := _offset_of(self.keys, tokens)) is not None:
             return jnp.where(
-                self._indices == len(self.keys), len(tokens), self._indices + off
+                self._indices >= len(self.keys), len(tokens), self._indices + off
             )
         if allow_missing and (off := _offset_of(tokens, self.keys)) is not None:
             inside = (self._indices >= off) & (self._indices < off + len(tokens))
@@ -526,12 +540,12 @@ class Index[Key: SupportsSorting]:
 
     @override
     def __str__(self) -> str:
-        keys_str = _format_keys(self.keys)
+        keys_str = format_keys(self.keys)
         return f"Index({self.cls.__name__}, keys={keys_str}, shape={self.shape})"
 
     @override
     def __repr__(self) -> str:
-        keys_str = _format_keys(self.keys)
+        keys_str = format_keys(self.keys)
         try:
             strings = np.asarray(self.keys + ("OOB",))[np.asarray(self._indices)]
             arr_str = str(strings)
@@ -571,7 +585,16 @@ class Index[Key: SupportsSorting]:
         cls = new if isinstance(new, type) else None
         return Index(new_keys, self._indices, max_count=self.max_count, _cls=cls)
 
-    def sum_over(self, array: Array) -> Table[Key, Array]:
+    @overload
+    def sum_over(self, array: Array) -> Table[Key, Array]: ...
+    @overload
+    def sum_over(
+        self, array: units.Quantity[E_M, E_KG, E_S, E_A, E_K]
+    ) -> Table[Key, units.Quantity[E_M, E_KG, E_S, E_A, E_K]]: ...
+
+    def sum_over(
+        self, array: Array | units.Quantity[E_M, E_KG, E_S, E_A, E_K]
+    ) -> Table[Key, Array | units.Quantity[E_M, E_KG, E_S, E_A, E_K]]:
         """Sums ``array`` values grouped by this index via segment sum.
 
         Uses a native sum for one key and wider accumulation for multiple keys,
@@ -591,7 +614,16 @@ class Index[Key: SupportsSorting]:
             _cls=self._cls,
         )
 
-    def max_over(self, array: Array) -> Table[Key, Array]:
+    @overload
+    def max_over(self, array: Array) -> Table[Key, Array]: ...
+    @overload
+    def max_over(
+        self, array: units.Quantity[E_M, E_KG, E_S, E_A, E_K]
+    ) -> Table[Key, units.Quantity[E_M, E_KG, E_S, E_A, E_K]]: ...
+
+    def max_over(
+        self, array: Array | units.Quantity[E_M, E_KG, E_S, E_A, E_K]
+    ) -> Table[Key, Array] | Table[Key, units.Quantity[E_M, E_KG, E_S, E_A, E_K]]:
         """Takes max of ``array`` values grouped by this index via segment max.
 
         Args:
@@ -602,8 +634,10 @@ class Index[Key: SupportsSorting]:
         """
         from kups.core.data.table import Table
 
-        out = segment_max(array, self._indices, self.num_labels)
-        return Table(self.keys, out, _cls=self._cls)
+        def _max(array: Array) -> Array:
+            return segment_max(array, self._indices, self.num_labels)
+
+        return Table(self.keys, units.apply(_max, array), _cls=self._cls)
 
     @staticmethod
     def find[L: SupportsSorting](obj: PyTree, cls: type[L]) -> Index[L]:
@@ -711,12 +745,12 @@ class Index[Key: SupportsSorting]:
     ) -> Index[K]: ...
     @overload
     @staticmethod
-    def concatenate[K: int](  # type: ignore[overload-overlap]
+    def concatenate[K: int](
         *indices: Index[K],
         shift_keys: Literal[True],
     ) -> Index[K]: ...
     @staticmethod
-    def concatenate(  # type: ignore[misc]
+    def concatenate(
         *indices: Index[Any],
         shift_keys: bool = False,
     ) -> Index[Any]:
@@ -739,15 +773,30 @@ class Index[Key: SupportsSorting]:
         if not shift_keys:
             new_keys = _merge_keys(*[i.keys for i in indices])
             new_indices = jnp.concatenate([i.indices_in(new_keys) for i in indices])
-            mc = 0
-            for i in indices:
-                if i.max_count is None:
-                    mc = None
-                    break
-                mc += i.max_count
+            mc = _summed_max_count(*indices)
             return Index(new_keys, new_indices, mc, _cls=indices[0].cls)
 
-        return _concatenate_shifted(*indices)  # type: ignore[arg-type]
+        return _concatenate_shifted(*indices)
+
+    @staticmethod
+    def stack[K: SupportsSorting](*indices: Index[K], axis: int = 0) -> Index[K]:
+        """Stack Index objects of equal shape along a new axis.
+
+        Keys are merged (deduplicated, sorted) and indices remapped into the
+        combined key space, as in ``concatenate``.
+
+        Args:
+            *indices: One or more Index objects to stack.
+            axis: Position of the new axis in the result.
+
+        Returns:
+            A single stacked Index.
+        """
+        assert len(indices) > 0, "At least 1 set of indices must be provided."
+        assert all(i.cls == indices[0].cls for i in indices)
+        keys = _merge_keys(*[i.keys for i in indices])
+        stacked = jnp.stack([i.indices_in(keys) for i in indices], axis=axis)
+        return Index(keys, stacked, _summed_max_count(*indices), _cls=indices[0].cls)
 
     @overload
     @staticmethod
@@ -765,7 +814,7 @@ class Index[Key: SupportsSorting]:
         *indices: Index[K],
     ) -> tuple[Array, ...]: ...
     @staticmethod
-    def match[K: SupportsSorting](*indices: Index[K]) -> tuple[Array, ...]:  # type: ignore[misc]
+    def match[K: SupportsSorting](*indices: Index[K]) -> tuple[Array, ...]:
         """Remap multiple Index objects into a shared key space.
 
         Merges the key vocabularies of all inputs and returns the integer
@@ -821,7 +870,7 @@ class IndexSubselectResult[Key: SupportsSorting]:
         yield self.gather
 
 
-def _format_keys(keys: tuple[Any, ...]) -> str:
+def format_keys(keys: tuple[Any, ...]) -> str:
     """Format keys as ranges when contiguous (e.g. '0-99') or as a tuple."""
     if len(keys) <= 1:
         return str(keys)
@@ -852,7 +901,7 @@ def _concatenate_shifted[Key: int](*indices: Index[Key]) -> Index[Key]:
         off += len(idx.keys)
     mc = max((i.max_count for i in indices if i.max_count is not None), default=None)
     result_keys = tuple(all_keys)
-    assert all(int(a) < int(b) for a, b in zip(result_keys, result_keys[1:])), (
+    assert all(int(a) < int(b) for a, b in itertools.pairwise(result_keys)), (
         f"Keys must be strictly increasing after offset shift, got {result_keys}"
     )
     return Index(result_keys, jnp.concatenate(parts), mc, _cls=indices[0].cls)
@@ -880,7 +929,7 @@ def unify_keys_by_cls[T](tree: T) -> T:
         indices = [v for _, v in items]
         all_keys = _merge_keys(*[v.keys for v in indices])
         matched = [v.update_labels(all_keys) for v in indices]
-        for (i, _), idx in zip(items, matched):
+        for (i, _), idx in zip(items, matched, strict=True):
             vals[i] = idx
     return jax.tree.unflatten(tree_def, vals)
 
@@ -900,7 +949,13 @@ def _merge_keys[Key: SupportsSorting](
     *tokens: tuple[Key, ...],
 ) -> tuple[Key, ...]:
     """Return the sorted union of multiple key tuples."""
-    return tuple(sorted(set(t for ts in tokens for t in ts)))
+    return tuple(sorted({t for ts in tokens for t in ts}))
+
+
+def _summed_max_count(*indices: Index[Any]) -> int | None:
+    """Sum of the ``max_count`` of all inputs, ``None`` if any input has none."""
+    counts = [i.max_count for i in indices if i.max_count is not None]
+    return sum(counts) if len(counts) == len(indices) else None
 
 
 find_index = Index.find

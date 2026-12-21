@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import weakref
 from collections.abc import Callable
 from functools import partial
@@ -45,6 +44,12 @@ from kups.core.utils.jax import PyTreeDef, dataclass
 
 @dataclass
 class AssertionContext:
+    """Runtime assertions collected while reinterpreting a traced function.
+
+    Attributes:
+        assertions: Assertions recorded so far, in trace order.
+    """
+
     assertions: tuple[RuntimeAssertion[Any, Any], ...] = ()
 
     def add_assertion(self: Self, assertion: RuntimeAssertion[Any, Any]) -> Self:
@@ -68,6 +73,7 @@ def check_assertion_handler(
     eqn: JaxprEqn,
     invals: list[TracerValue],
 ) -> HandlerResult[AssertionContext]:
+    """Replace a ``check_assertion`` equation with the conjunction of the assertions collected so far."""
     return HandlerResult(ctx, [ctx.check_assertions()])
 
 
@@ -77,6 +83,7 @@ def assertion_handler(
     eqn: JaxprEqn,
     invals: list[TracerValue],
 ) -> HandlerResult[AssertionContext]:
+    """Record an ``assertion`` equation in the context, then bind it unchanged."""
     # meta-data for assertion
     _, bind_params = get_bind_params(eqn)
     message = bind_params["message"]
@@ -90,7 +97,11 @@ def assertion_handler(
     # Convert static_info back from hashable format
     static_info = dict(static_info_hashable)
 
-    pred = invals[0]
+    # invals[0] is the predicate. A constant predicate is a jaxpr literal, which
+    # the interpreter passes as its raw value (a NumPy/Python scalar, or JAX's
+    # TypedNdArray wrapper on newer JAX) rather than a jax.Array. Normalize it
+    # so every consumer of RuntimeAssertion.predicate gets the declared type.
+    pred = jnp.asarray(invals[0])
     num_fmt_args = len(fmt_arg_names)
     fmt_arg_values = invals[1 : 1 + num_fmt_args]
 
@@ -105,9 +116,7 @@ def assertion_handler(
         raise ValueError(
             f"Expected {len(fmt_arg_names)} format arguments, but got {len(fmt_arg_values)}."
         )
-    fmt_args = {
-        name: value for name, value in zip(fmt_arg_names, fmt_arg_values, strict=True)
-    }
+    fmt_args = dict(zip(fmt_arg_names, fmt_arg_values, strict=True))
 
     ctx = ctx.add_assertion(
         RuntimeAssertion(
@@ -176,7 +185,7 @@ class _AssertionPacker:
             Assertions with the templates' structure.
         """
         out: list[RuntimeAssertion[Any, Any]] = []
-        for treedef, spec in zip(self.treedefs, self.specs):
+        for treedef, spec in zip(self.treedefs, self.specs, strict=True):
             leaves = [
                 packed[g][o : o + int(np.prod(shape, dtype=int))].reshape(shape)
                 for g, o, shape in spec
@@ -309,16 +318,20 @@ def _merge_loop_assertion(
     old: RuntimeAssertion[Any, Any], new: RuntimeAssertion[Any, Any]
 ) -> RuntimeAssertion[Any, Any]:
     combine = old.loop_merge.combine
+
+    def merge_leaf(o: Array, n: Array) -> Array:
+        return combine(old.predicate, o, new.predicate, n)
+
     fmt_args, fix_args = jax.tree.map(
-        lambda o, n: combine(old.predicate, o, new.predicate, n),
+        merge_leaf,
         (old.fmt_args, old.fix_args),
         (new.fmt_args, new.fix_args),
     )
-    return dataclasses.replace(
-        old,
-        predicate=jnp.where(new.predicate, old.predicate, new.predicate),
-        fmt_args=fmt_args,
-        fix_args=fix_args,
+    predicate = jnp.where(new.predicate, old.predicate, new.predicate)
+    return (
+        bind(old)
+        .focus(lambda a: (a.predicate, a.fmt_args, a.fix_args))
+        .set((predicate, fmt_args, fix_args))
     )
 
 
@@ -424,11 +437,16 @@ def shard_map_handler(
     *,
     context_sharding: jax.sharding.PartitionSpec | None = None,
 ) -> HandlerResult[AssertionContext]:
+    """Reinterpret a ``shard_map`` equation with every context leaf sharded as ``context_sharding``."""
+
+    def leaf_spec(_: object) -> jax.sharding.PartitionSpec | None:
+        return context_sharding
+
     def declare_ctx_in_specs(ctx: AssertionContext) -> AssertionContext:
-        return jax.tree.map(lambda _: context_sharding, ctx)
+        return jax.tree.map(leaf_spec, ctx)
 
     def declare_ctx_out_specs(ctx: AssertionContext) -> AssertionContext:
-        return jax.tree.map(lambda _: context_sharding, ctx)
+        return jax.tree.map(leaf_spec, ctx)
 
     return default_shard_map_handler(
         interpreter,
@@ -467,83 +485,37 @@ def with_runtime_assertions[**P, R](
     policy: InterpreterPolicy = InterpreterPolicy.RAISE,
     context_sharding: jax.sharding.PartitionSpec | None = None,
 ) -> Callable[P, tuple[R, tuple[RuntimeAssertion[Any, Any], ...]]]:
-    """
-    Decorator that enables runtime assertion tracing for JAX functions.
+    """Decorator that collects the runtime assertions a JAX function evaluates.
 
-    This decorator wraps a function to intercept and collect all runtime assertions
-    created with `runtime_assert` during execution. The wrapped function returns
-    both the original result and a tuple of all assertions that were evaluated,
-    allowing for post-execution analysis, debugging, and optional error recovery.
+    The wrapped function returns its result together with every assertion
+    created with `runtime_assert` during the call, threaded through ``jit``,
+    ``vmap``, ``grad`` and control flow.
 
     Args:
         fn: The function to wrap with assertion tracing capabilities
         policy: What to do with assertions the interpreter cannot reach, e.g.
             inside ``jax.custom_jvp``: RAISE (default), WARN or IGNORE (see
             [InterpreterPolicy][kups.core.effects.interpreter.InterpreterPolicy]).
-        context_sharding: Optional sharding specification for distributed contexts.
-            When provided, assertion contexts are sharded according to this spec
-            for multi-device computations.
+        context_sharding: Sharding of the assertion contexts in multi-device
+            computations.
 
     Returns:
-        A wrapped function that returns a tuple of (original_result, assertions_tuple).
-        The assertions tuple contains all RuntimeAssertion instances encountered
-        during execution, preserving order and enabling post-hoc analysis.
+        A wrapped function returning ``(result, assertions)``, with the
+        RuntimeAssertion instances in the order they were encountered.
 
     Type Parameters:
         P: Parameter specification of the wrapped function (ParamSpec)
         R: Return type of the wrapped function
 
     Example:
-        Basic usage:
         ```python
         @with_runtime_assertions
-        def validate_computation(x):
+        def square(x):
             runtime_assert(x > 0, "x must be positive")
-            return x ** 2
+            return x**2
 
-        result, assertions = validate_computation(jnp.array(5.0))
-        # result = 25.0, assertions contains one RuntimeAssertion
+        result, assertions = square(jnp.array(5.0))
         ```
-
-        With custom policy:
-        ```python
-        traced_fn = with_runtime_assertions(
-            my_function,
-            policy=InterpreterPolicy.WARN
-        )
-        result, assertions = traced_fn(inputs)
-        ```
-
-        Distributed computation:
-        ```python
-        sharded_fn = with_runtime_assertions(
-            distributed_computation,
-            context_sharding=jax.sharding.PartitionSpec('data', None)
-        )
-        ```
-
-        Error analysis and recovery:
-        ```python
-        result, assertions = traced_fn(initial_state)
-
-        # Check for failures
-        failed_assertions = [a for a in assertions if a.failed()]
-        if failed_assertions:
-            # Attempt automatic fixing
-            fixed_state = initial_state
-            for assertion in failed_assertions:
-                if assertion.fix_fn is not None:
-                    fixed_state = assertion.fix(fixed_state)
-
-            # Re-run with fixed state
-            result, _ = traced_fn(fixed_state)
-        ```
-
-    Note:
-        The decorator integrates seamlessly with JAX transformations including
-        jit, vmap, grad, and scan. Assertions are properly threaded through
-        control flow operations and maintain correct semantics under
-        transformations.
     """
     interpreter = Interpreter(
         {

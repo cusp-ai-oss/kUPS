@@ -104,7 +104,7 @@ class Once(LoggingFrequency):
 class EveryNStep(LoggingFrequency):
     """Logs data every N steps, creating datasets with a time dimension.
 
-    Args:
+    Attributes:
         n: The interval between logging steps (e.g., n=10 logs at steps 0, 10, 20, ...).
     """
 
@@ -138,7 +138,7 @@ class Compression:
     get many-frame chunks (capturing cross-step redundancy without per-chunk
     bloat). Scalar datasets are stored uncompressed.
 
-    Args:
+    Attributes:
         codec: HDF5 compression filter: ``"zstd"`` (via hdf5plugin), ``"gzip"``,
             or ``"lzf"``. zstd is several times faster than gzip at a comparable
             (often better) ratio on trajectory data, but its files require the
@@ -209,7 +209,7 @@ class Compression:
 class WriterGroupConfig[State, Storage]:
     """Configuration for a single logging group.
 
-    Args:
+    Attributes:
         view: A lens that extracts Storage data from the full State.
         logging_frequency: Controls when this data should be logged.
         compression: Compression/chunking policy, or ``None`` to store
@@ -223,7 +223,11 @@ class WriterGroupConfig[State, Storage]:
 
 @dataclass(frozen=True)
 class GroupWriters[State, Storage](WriterGroupConfig[State, Storage]):
-    """Internal class combining a WriterGroupConfig with its initialized HDF5 writer."""
+    """Internal class combining a WriterGroupConfig with its initialized HDF5 writer.
+
+    Attributes:
+        writer: Writer for this group's datasets.
+    """
 
     writer: Hdf5ObjWriter[Storage]
 
@@ -269,6 +273,15 @@ class HDF5StorageWriter[State, WriterConfig]:
     The block size is chosen per group so the largest leaf writes about one chunk
     per flush, bounding the buffer to roughly one chunk regardless of system size;
     buffers are flushed on ``__exit__``.
+
+    Attributes:
+        out_path: Path of the HDF5 file to create; overwritten if it exists.
+        config: Pytree whose leaves are ``WriterGroupConfig``, one per group.
+        initial_state: Sample state that sets each dataset's shape and dtype.
+        total_steps: Number of simulation steps, sizing the time axes.
+        compile_views: Compile views that compute observables from device state.
+            Disable for samples already on the host to avoid converting them
+            back to device arrays at each log.
     """
 
     out_path: str | Path
@@ -276,9 +289,6 @@ class HDF5StorageWriter[State, WriterConfig]:
     initial_state: State
     total_steps: int
     compile_views: bool = field(default=True, kw_only=True)
-    """Compile views that compute observables from device state. Disable for samples
-    already on the host to avoid converting them back to device arrays at each log.
-    """
 
     # Private runtime state (set in __enter__)
     _file: h5py.File | None = field(init=False, default=None, repr=False)
@@ -374,7 +384,7 @@ class HDF5StorageWriter[State, WriterConfig]:
 
 def _init_group_writers[S, WC](
     hdf5_file: h5py.File,
-    config: WC,  # type: ignore
+    config: WC,
     state: S,
     total_steps: int,
     *,
@@ -387,12 +397,17 @@ def _init_group_writers[S, WC](
         config: Pytree of ``WriterGroupConfig`` leaves describing each group.
         state: Initial state, used to size each group's datasets.
         total_steps: Total steps in the run, used for the leading dimensions.
+        compile_views: Whether to jit-compile each group's view of the state.
 
     Returns:
         One ``GroupWriters`` per config leaf, in leaf order.
     """
+
+    def is_group_config(x: object) -> bool:
+        return isinstance(x, WriterGroupConfig)
+
     confs_and_paths, conf_structure = jax.tree.flatten_with_path(
-        config, is_leaf=lambda x: isinstance(x, WriterGroupConfig)
+        config, is_leaf=is_group_config
     )
     confs_and_paths: list[tuple[tuple[int, ...], WriterGroupConfig[S, Any]]]
     assert all(isinstance(c[1], WriterGroupConfig) for c in confs_and_paths), (
@@ -427,7 +442,11 @@ def _init_group_writers[S, WC](
 
 @dataclass
 class Hdf5ObjWriter[Storage]:
-    """Low-level writer for a single HDF5 group that stores a pytree of JAX arrays."""
+    """Low-level writer for a single HDF5 group that stores a pytree of JAX arrays.
+
+    Attributes:
+        datasets: One dataset per array leaf, in pytree-leaf order.
+    """
 
     datasets: list[h5py.Dataset]
 
@@ -482,7 +501,7 @@ class Hdf5ObjWriter[Storage]:
             state: Value whose leaves are written.
             index: Dataset index to write each leaf to.
         """
-        for dataset, value in zip(self.datasets, jax.tree.leaves(state)):
+        for dataset, value in zip(self.datasets, jax.tree.leaves(state), strict=True):
             dataset[index] = np.asarray(value)
 
     def write_block(self, states: list[Storage], start: int) -> None:
@@ -517,6 +536,9 @@ def _stack_leaves(states: list[Any]) -> list[jax.Array]:
 @dataclass
 class HDF5StorageReader[Config]:
     """Reader for HDF5 files created by HDF5StorageWriter.
+
+    Attributes:
+        path: Path of the HDF5 file to read.
 
     Usage:
         ```python
@@ -568,14 +590,14 @@ class HDF5StorageReader[Config]:
             A reader for the focused group.
         """
         if isinstance(view_or_name, str):
-            return GroupReader[Storage](self.file[view_or_name])  # type: ignore - h5py is not very good with types
+            return GroupReader[Storage](self.file[view_or_name])
         view = view_or_name
         group_names = self.list_groups()
         try:
             if "config_pytree" in self.file:
-                raw = bytes(self.file["config_pytree"][()])  # type: ignore - h5py typing
+                raw = bytes(self.file["config_pytree"][()])
             else:
-                raw = bytes(self.file.attrs["config_pytree"])  # type: ignore - legacy
+                raw = bytes(self.file.attrs["config_pytree"])
             conf_treedef = pickle.loads(raw)
         except Exception as e:
             raise ValueError("Failed to read config pytree") from e
@@ -594,32 +616,34 @@ class HDF5StorageReader[Config]:
             Group names, in config-pytree leaf order.
         """
         try:
-            group_names = json.loads(self.file.attrs["group_names"])  # type: ignore - h5py is not very good with types
-            return group_names
+            return json.loads(self.file.attrs["group_names"])
         except Exception as e:
             raise ValueError("Failed to read group names") from e
 
 
 @dataclass
 class GroupReader[Storage]:
-    """Reader for a single HDF5 logging group, providing array-like access."""
+    """Reader for a single HDF5 logging group, providing array-like access.
+
+    Attributes:
+        group: Open HDF5 group holding the datasets.
+    """
 
     group: h5py.Group
 
     @cached_property
     def paths(self) -> list[str]:
         """Dataset names for this group's array leaves, in pytree-leaf order."""
-        return json.loads(self.group.attrs["paths"])  # type: ignore - h5py is not very good with types
+        return json.loads(self.group.attrs["paths"])
 
     @cached_property
     def tree_def(self) -> PyTreeDef[Storage]:
         """Pytree structure of the stored value, for reassembling reads into Storage."""
         if "tree_def" in self.group:
-            raw = bytes(self.group["tree_def"][()])  # type: ignore - h5py typing
+            raw = bytes(self.group["tree_def"][()])
         else:
-            raw = bytes(self.group.attrs["tree_def"])  # type: ignore - legacy
-        tree_def = pickle.loads(raw)
-        return tree_def
+            raw = bytes(self.group.attrs["tree_def"])
+        return pickle.loads(raw)
 
     @cached_property
     def _names_tree(self) -> Storage:
@@ -631,15 +655,16 @@ class GroupReader[Storage]:
         field read touches only those datasets.
         """
         with no_post_init():
-            return self.tree_def.unflatten(self.paths)  # type: ignore - string leaves stand in for arrays
+            # pyrefly: ignore[bad-argument-type]  # string leaves stand in for arrays
+            return self.tree_def.unflatten(self.paths)
 
     def _read_leaves(
         self, leaves: list[str], treedef: PyTreeDef[Any], index: Index
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         def read_dataset(
             name: str,
         ) -> np.ndarray[tuple[int, ...], np.dtype[np.generic]]:
-            return self.group["".join(map(str, name))][index]  # type: ignore - pylance doesn't understand h5py correctly.
+            return self.group["".join(map(str, name))][index]
 
         with no_post_init():
             return treedef.unflatten(jax.tree.map(read_dataset, leaves))
@@ -698,7 +723,7 @@ class GroupReader[Storage]:
             value or the focused field); the final chunk may be shorter.
         """
         assert chunk_size > 0, "chunk_size must be positive"
-        length = self.group["".join(map(str, self.paths[0]))].shape[0]  # type: ignore - h5py typing
+        length = self.group["".join(map(str, self.paths[0]))].shape[0]
         for start in range(0, length, chunk_size):
             yield self.read(slice(start, start + chunk_size), select=select)
 
@@ -721,6 +746,12 @@ class BackgroundWriter[State, WriterConfig]:
     When a group's batch size is >1 its per-step data is buffered and written in
     contiguous blocks, amortising per-write overhead. Buffers are flushed when full
     and once more when the thread stops.
+
+    Attributes:
+        storage_writer: Writer that owns the file and the group writers.
+        data_queue: Pending ``(group_index, dataset_index, data)`` batches, one
+            list per logged step.
+        running: Event that keeps the loop running while set.
     """
 
     storage_writer: HDF5StorageWriter[State, WriterConfig]

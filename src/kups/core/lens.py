@@ -29,14 +29,19 @@ import copy
 import enum
 import functools as ft
 import inspect
-from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
+from collections.abc import (
+    Callable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    Sequence,
+)
 from dataclasses import is_dataclass, replace
 from functools import partial
 from typing import (
     Any,
-    Callable,
     Generic,
-    Iterator,
     Protocol,
     Self,
     TypeVar,
@@ -100,6 +105,7 @@ def view[S, R](where: Callable[[S], R], /, cls: type[S] | None = None) -> View[S
 
     Args:
         where: A function that extracts a value from the data structure
+        cls: Source type, only used to pin ``S`` for the type checker
 
     Returns:
         A View instance that wraps the provided function
@@ -119,7 +125,6 @@ class Update[S, R](Protocol):
 
 
 type Modifier[R] = Callable[[R], R]
-"""Type alias for a function that transforms a value."""
 
 
 class _NOT_SET_TYPE(enum.Enum):
@@ -408,7 +413,6 @@ class BaseLens(Lens[S, R], abc.ABC):
 
     @override
     def focus[B](self, where: Callable[[R], B]) -> Lens[S, B]:
-        # pyrefly: ignore [bad-argument-type]
         return NestedLens(self, SimpleLens(view(where)))
 
     @override
@@ -424,7 +428,6 @@ class BaseLens(Lens[S, R], abc.ABC):
     @override
     def at(self, idxs: Any, *, args: ScatterArgs | None = None) -> Lens[S, R]:
         """Create a lens that slices the focused pytree at the given indices."""
-        # pyrefly: ignore [bad-argument-type]
         return IndexLens(self, idxs, args=args if args is not None else {})
 
     @override
@@ -490,7 +493,11 @@ class SimpleLens(BaseLens[S, R]):
 
 @dataclass
 class ConstLens(BaseLens[S, R]):
-    """Lens that always returns a constant value; set is a no-op."""
+    """Lens that always returns a constant value; set is a no-op.
+
+    Attributes:
+        value: Value returned by every ``get``.
+    """
 
     value: R
 
@@ -514,6 +521,10 @@ class MergedLens(BaseLens[S, tuple[R, R2]]):
 
     This lens combines two lenses into a single lens that accesses both focused values
     as a tuple. It allows you to work with multiple parts of a data structure simultaneously.
+
+    Attributes:
+        left: Lens for the first element of the tuple.
+        right: Lens for the second element of the tuple.
     """
 
     left: Lens[S, R] = field(static=True)
@@ -526,7 +537,7 @@ class MergedLens(BaseLens[S, tuple[R, R2]]):
     # pyright throws: "object*" is not assignable to "tuple[R3@set, R4@set]"
     # It sounds like an inference issue as I cannot follow where object* is inferred.
     @override
-    def set[S2, R3, R4](  # type: ignore[reportIncompatibleMethodOverride]
+    def set[S2, R3, R4](
         self: MergedLens[S2, R3, R4], state: S2, /, value: tuple[R3, R4]
     ) -> S2:
         state = self.left.set(state, value[0])
@@ -540,6 +551,10 @@ class NestedLens(BaseLens[S, R2], Generic[S, R, R2]):
     This lens combines an outer lens (S -> A) with an inner lens (A -> B)
     to create a composite lens (S -> B). Operations are performed by first
     applying the outer lens, then the inner lens.
+
+    Attributes:
+        outer: Lens from the state to the intermediate value.
+        inner: Lens from the intermediate value to the focus.
     """
 
     outer: Lens[S, R] = field(static=True)
@@ -563,6 +578,10 @@ class SimpleBoundLens(BoundLens[S, R]):
 
     This provides a convenient interface for repeatedly operating on the same
     data structure without having to pass it as a parameter each time.
+
+    Attributes:
+        lens: Lens applied to ``target``.
+        target: Data structure the lens reads from and writes into.
     """
 
     lens: Lens[S, R] = field(static=True)
@@ -714,6 +733,12 @@ class IndexLens(BaseLens[S, R]):
 
     This lens wraps another lens and applies JAX array indexing operations
     to slice, index, or select specific elements from arrays in the focused data.
+
+    Attributes:
+        lens: Lens to the data whose array leaves are indexed.
+        idxs: Index applied to the leading axis of every array leaf.
+        args: Scatter and gather keyword arguments, merged over a leaf's own
+            ``scatter_args``.
     """
 
     lens: Lens[S, R] = field(static=True)
@@ -781,7 +806,11 @@ TreePath = tuple[TreeKey, ...]
 
 @dataclass
 class TreePathView:
-    """A view that follows a path of keys/attributes through a pytree."""
+    """A view that follows a path of keys/attributes through a pytree.
+
+    Attributes:
+        path: Keys applied in order, from the root to the viewed node.
+    """
 
     path: TreePath
 
@@ -922,7 +951,9 @@ def bind[S](obj: S) -> BoundLens[S, S]: ...
 def bind[S, R](obj: S, where: Callable[[S], R]) -> BoundLens[S, R]: ...
 
 
-def bind[S, R](obj: S, where: Callable[[S], R] | None = None) -> BoundLens[S, R]:
+def bind[S, R](
+    obj: S, where: Callable[[S], R] | None = None
+) -> BoundLens[S, R] | BoundLens[S, S]:
     """Create a bound lens from a getter function and a data structure.
 
     This is a convenience function that creates a lens and immediately binds
@@ -936,7 +967,7 @@ def bind[S, R](obj: S, where: Callable[[S], R] | None = None) -> BoundLens[S, R]
         A BoundLens that operates on the given object
     """
     if where is None:
-        return SimpleBoundLens(lens(lambda x: x), obj)  # type: ignore[return-value]
+        return SimpleBoundLens(lens(identity, cls=type(obj)), obj)
     return SimpleBoundLens(lens(where), obj)
 
 
@@ -968,8 +999,7 @@ class _PathTraversal:
     def __iter__(self) -> Iterator[Any]:
         current = self.current
         if isinstance(current, Mapping):
-            for key in current:
-                yield key
+            yield from current
         elif isinstance(current, Sequence):
             for idx in range(len(current)):
                 yield self[idx]
@@ -1262,13 +1292,15 @@ class _ItemLens:
                 return obj.__class__(**new_mapping)
             except TypeError:
                 # Some mappings like MappingProxyType take a single positional arg
-                return obj.__class__(new_mapping)  # type: ignore[call-arg]
+                # pyrefly: ignore[bad-argument-count]
+                return obj.__class__(new_mapping)
         elif isinstance(obj, Sequence):
             # Build list first, then pass to constructor
             items = list(obj)
             items[self.key] = value
             try:
-                return obj.__class__(items)  # type: ignore[call-arg]
+                # pyrefly: ignore[bad-argument-count]
+                return obj.__class__(items)
             except TypeError:
                 # Fallback: try unpacking as separate arguments
                 return obj.__class__(*items)
@@ -1294,7 +1326,7 @@ class _TreeLens:
     children: tuple[_UntypedLens, ...]
 
     def get(self, obj: Any) -> Any:
-        leaves = map(lambda child: child.get(obj), self.children)
+        leaves = (child.get(obj) for child in self.children)
         return jax.tree.unflatten(self.treedef, leaves)
 
     def set(self, obj: Any, value: Any) -> Any:
@@ -1336,7 +1368,7 @@ def _check_paths_disjoint(leaves: Sequence[_PathTraversal]) -> None:
     """Raise if two focus paths are equal or one is a prefix of the other.
 
     Setting through overlapping paths is order dependent: the later write wins
-    silently and ``get`` after ``set`` no longer returns what was set. Paths with
+    silently and ``get`` after ``set`` does not return what was set. Paths with
     unhashable item keys (e.g. array indices) cannot be compared and are skipped.
     """
 
@@ -1424,77 +1456,37 @@ class HasLensFields(metaclass=FieldMetaAccess):
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         if cls is HasLensFields:
             raise TypeError(
-                "Can't instantiate abstract class {}".format(HasLensFields.__name__)
+                f"Can't instantiate abstract class {HasLensFields.__name__}"
             )
-        return super(HasLensFields, cls).__new__(cls)
+        return super().__new__(cls)
 
 
 class LensField[B](abc.ABC):
     """Type annotation for lens-enabled fields in dataclasses.
 
-    LensField provides a type-safe way to enable lens access on dataclass fields.
-    When a dataclass inherits from HasLensFields, fields annotated with LensField[T]
-    can be accessed both as regular attributes and as lenses.
+    On a dataclass deriving from HasLensFields, a field annotated with
+    ``LensField[B]`` returns a ``Lens[MyClass, B]`` on class access
+    (``MyClass.field``) and the plain value of type ``B`` on instance access
+    (``obj.field``). The FieldMetaAccess metaclass intercepts the class access.
+    Use ``lens_field()`` instead of ``field()`` to give such a field a default
+    value or field options.
 
     Type Parameters:
         B: The type of the field value
 
-    Behavior:
-        - **Class access** (e.g., `MyClass.field`): Returns a `Lens[MyClass, B]`
-          that can be used for functional operations like `get()`, `set()`, `focus()`
-        - **Instance access** (e.g., `obj.field`): Returns the actual field value
-          of type `B`, behaving like a normal attribute
-
-    Usage:
-        For dataclasses deriving from HasLensFields, annotate fields with LensField[T]
-        to enable lens access. Regular dataclasses without HasLensFields inheritance
-        do not support lens access through field annotations.
-
-    Examples:
-        >>> from kups.core.utils.jax import dataclass
-        >>> from kups.core.lens import LensField, HasLensFields
-        >>> import jax.numpy as jnp
-        >>> from jax import Array
-        >>>
+    Example:
         >>> @dataclass
-        >>> class Point(HasLensFields):
+        ... class Point(HasLensFields):
         ...     x: LensField[float]
-        ...     y: LensField[Array]
-        >>>
-        >>> # Instance access - normal field behavior
-        >>> point = Point(x=1.0, y=jnp.array([1.0, 2.0, 3.0]))
-        >>> point.x  # Returns 1.0
-        >>> point.y  # Returns Array([1., 2., 3.])
-        >>>
-        >>> # Class access - returns a lens
-        >>> x_lens = Point.x  # Returns Lens[Point, float]
-        >>> x_lens.get(point)  # Returns 1.0
-        >>> new_point = x_lens.set(point, 5.0)  # Returns Point(x=5.0, y=...)
-        >>>
-        >>> # Compose with other lenses
-        >>> doubled_x_lens = Point.x.focus(lambda x: x * 2)
-        >>> doubled_x_lens.get(point)  # Returns 2.0
-        >>>
-        >>> # Works in JAX transformations
-        >>> @jax.jit
-        >>> def increment_y(p: Point) -> Point:
-        ...     return Point.y.set(p, p.y + 1.0)
-
-    Notes:
-        - Only works with dataclasses that inherit from HasLensFields
-        - The metaclass FieldMetaAccess intercepts class attribute access to return lenses
-        - Compatible with JAX transformations when used with jax-compatible
-          dataclasses (e.g., from `kups.core.utils.jax`)
-        - Use `lens_field()` instead of `field()` for type-safe field definitions
-          with default values or field options
+        >>> point = Point(x=1.0)
+        >>> point.x  # 1.0
+        >>> Point.x.set(point, 5.0)  # Point(x=5.0)
     """
 
     def __new__(cls) -> Self:
         if cls is LensField:
-            raise TypeError(
-                "Can't instantiate abstract class {}".format(LensField.__name__)
-            )
-        return super(LensField, cls).__new__(cls)
+            raise TypeError(f"Can't instantiate abstract class {LensField.__name__}")
+        return super().__new__(cls)
 
     @overload
     def __get__[A: HasLensFields](
@@ -1535,58 +1527,33 @@ def _lens_field_handler(cls: type, name: str) -> Lens[Any, Any]:
 class lens_property[S, B]:
     """Decorator to create a lens-enabled property.
 
-    This decorator allows properties to behave like LensField, returning a lens when
-    accessed on the class and the property value when accessed on an instance.
+    Like LensField, the property returns a ``Lens[MyClass, B]`` on class access
+    (``MyClass.prop``) and its value on instance access (``obj.prop``). The
+    decorated function must be a plain getter taking only ``self``; setting
+    through the lens returns a new instance with the updated value.
 
     Type Parameters:
+        S: The type of the owning class
         B: The type of the property value
 
-    Behavior:
-        - **Class access** (e.g., `MyClass.prop`): Returns a `Lens[MyClass, B]`
-          that can be used for functional operations like `get()`, `set()`, `focus()`
-        - **Instance access** (e.g., `obj.prop`): Returns the property value of type `B`,
-          behaving like a normal property
-
-    Examples:
-        >>> from kups.core.utils.jax import dataclass
-        >>> from kups.core.lens import lens_property, HasLensFields
-        >>>
+    Example:
         >>> @dataclass
-        >>> class Temperature(HasLensFields):
+        ... class Temperature(HasLensFields):
         ...     _kelvin: float
         ...
         ...     @lens_property
         ...     def kelvin(self) -> float:
         ...         return self._kelvin
-        ...
-        ...     @lens_property
-        ...     def celsius(self) -> float:
-        ...         return self._kelvin - 273.15
-        >>>
         >>> temp = Temperature(_kelvin=300.0)
-        >>>
-        >>> # Instance access returns values
-        >>> temp.kelvin    # 300.0
-        >>> temp.celsius   # 26.85
-        >>>
-        >>> # Class access returns lenses
-        >>> kelvin_lens = Temperature.kelvin  # Lens[Temperature, float]
-        >>> celsius_lens = Temperature.celsius  # Lens[Temperature, float]
-        >>>
-        >>> # Use lenses for functional updates
-        >>> kelvin_lens.get(temp)  # 300.0
-        >>> celsius_lens.get(temp)  # 26.85
-
-    Notes:
-        - Only works with classes that inherit from HasLensFields
-        - The decorated function should be a simple getter (no parameters other than self)
-        - Setting through the lens creates a new instance with the updated value
+        >>> temp.kelvin  # 300.0
+        >>> Temperature.kelvin.get(temp)  # 300.0
     """
 
     def __init__(self, fget: Callable[[S], B]) -> None:
         self._fget = fget
         self._name: str | None = None
-        ft.update_wrapper(self, fget)  # type: ignore[arg-type]
+        # pyrefly: ignore[bad-argument-type]
+        ft.update_wrapper(self, fget)
 
     def __set_name__(self, owner: type[S], name: str) -> None:
         self._name = name

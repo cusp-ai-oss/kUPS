@@ -17,8 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Periodic3D
-from kups.core.constants import BOHR, HARTREE
 from kups.core.data import Index, Table, WithIndices
 from kups.core.lens import Lens, View, bind, lens
 from kups.core.neighborlist import (
@@ -30,7 +30,6 @@ from kups.core.patch import Accept, IdPatch, Patch, Probe, WithPatch
 from kups.core.potential import (
     EMPTY,
     EMPTY_LENS,
-    Energy,
     Potential,
     PotentialOut,
     ScaledPotential,
@@ -55,11 +54,11 @@ from kups.core.utils.jax import (
     tree_zeros_like,
 )
 from kups.core.utils.kahan import KahanSummand
-from kups.core.utils.math import erfc_over, triangular_3x3_matmul
+from kups.core.utils.math import erfc_over
 from kups.core.utils.ops import where_broadcast_last
 from kups.potential.classical.coulomb import (
-    _pairwise_coulomb_energy,
     coulomb_pair_energy,
+    pairwise_coulomb_energy,
 )
 from kups.potential.common.energy import (
     EnergyFunction,
@@ -89,15 +88,30 @@ from .parameters import (
 )
 from .reciprocal import _structure_factor_full, _use_grid_response
 
-TO_STANDARD_UNITS = HARTREE * BOHR
+# Dimension of a squared charge.
+type ChargeSquared = units.Quantity[0, 0, 2, 2, 0]
+
+# Dimension of an energy per squared charge.
+type EnergyPerChargeSquared = units.Quantity[2, 1, -4, -2, 0]
 
 
 @dataclass
 class EwaldCache[Gradient, Hessian]:
-    """Compensated structure factors, prefactors and component outputs for updates."""
+    """Compensated structure factors, prefactors and component outputs for updates.
 
-    structure_factor: KahanSummand[Array]  # (n_groups, n_kvecs, 2)
-    prefactor: Array  # (n_groups, n_kvecs)
+    Attributes:
+        structure_factor: Compensated real and imaginary structure factors,
+            shape ``(n_systems, n_kvecs, 2)``.
+        prefactor: Reciprocal weights ``P(k)``, shape ``(n_systems, n_kvecs)``.
+        short_range: Compensated real-space potential output.
+        long_range: Compensated reciprocal-space potential output.
+        self_interaction: Compensated self-interaction potential output.
+        net_charge: Compensated neutralizing-background potential output.
+        exclusion: Compensated excluded-pair correction output.
+    """
+
+    structure_factor: KahanSummand[units.Charge]  # (n_groups, n_kvecs, 2)
+    prefactor: units.Wavenumber  # (n_groups, n_kvecs)
     short_range: KahanSummand[PotentialOut[Gradient, Hessian]]
     long_range: KahanSummand[PotentialOut[Gradient, Hessian]]
     self_interaction: KahanSummand[PotentialOut[Gradient, Hessian]]
@@ -121,13 +135,17 @@ class EwaldCache[Gradient, Hessian]:
             Structure-factor, prefactor and component-output caches set to zero.
         """
         out = PotentialOut(
-            Table.arange(jnp.zeros(n_sys, dtype=float), label=SystemId),
+            Table.arange(
+                units.from_dim(jnp.zeros(n_sys, float), units.ENERGY), label=SystemId
+            ),
             gradient,
             hessian,
         )
         return EwaldCache(
-            KahanSummand.init(jnp.zeros((n_sys, n_kvecs, 2), dtype=float)),
-            jnp.zeros((n_sys, n_kvecs), dtype=float),
+            KahanSummand.init(
+                units.from_dim(jnp.zeros((n_sys, n_kvecs, 2), float), units.CHARGE)
+            ),
+            units.from_dim(jnp.zeros((n_sys, n_kvecs), float), units.WAVENUMBER),
             KahanSummand.init(tree_zeros_like(out)),
             KahanSummand.init(tree_zeros_like(out)),
             KahanSummand.init(tree_zeros_like(out)),
@@ -138,10 +156,18 @@ class EwaldCache[Gradient, Hessian]:
 
 @dataclass
 class EwaldCachePatch[State, Gradient, Hessian](Patch[State]):
-    """Accept or reject each system's structure factor and prefactor."""
+    """Accept or reject each system's structure factor and prefactor.
 
-    new_structure_factor: KahanSummand[Array]
-    new_prefactor: Array
+    Attributes:
+        new_structure_factor: Proposed compensated structure factors, shape
+            ``(n_systems, n_kvecs, 2)``.
+        new_prefactor: Proposed reciprocal weights, shape ``(n_systems, n_kvecs)``.
+        system_idx: System of each row of the proposed arrays.
+        lens: Lens to the Ewald cache in the state.
+    """
+
+    new_structure_factor: KahanSummand[units.Charge]
+    new_prefactor: units.Wavenumber
     system_idx: Index[SystemId]
     lens: Lens[State, EwaldCache[Gradient, Hessian]] = field(static=True)
 
@@ -158,19 +184,28 @@ class EwaldCachePatch[State, Gradient, Hessian](Patch[State]):
         """
         mask = accept[self.system_idx]
         update = (self.new_structure_factor, self.new_prefactor)
+
+        def select(new: Array, old: Array) -> Array:
+            return where_broadcast_last(mask, new, old)
+
         return self.lens.focus(lambda c: (c.structure_factor, c.prefactor)).apply(
             state,
-            lambda current: jax.tree.map(
-                lambda new, old: where_broadcast_last(mask, new, old), update, current
-            ),
+            lambda current: jax.tree.map(select, update, current),
         )
 
 
 @dataclass
 class EwaldCacheDeltaPatch[State, Gradient, Hessian](Patch[State]):
-    """Add each accepted system's structure-factor change to the compensated cache."""
+    """Add each accepted system's structure-factor change to the compensated cache.
 
-    structure_factor_delta: Array
+    Attributes:
+        structure_factor_delta: New-minus-old structure factors, shape
+            ``(n_systems, n_kvecs, 2)``.
+        system_idx: System of each row of the delta.
+        lens: Lens to the Ewald cache in the state.
+    """
+
+    structure_factor_delta: units.Charge
     system_idx: Index[SystemId]
     lens: Lens[State, EwaldCache[Gradient, Hessian]] = field(static=True)
 
@@ -186,13 +221,13 @@ class EwaldCacheDeltaPatch[State, Gradient, Hessian](Patch[State]):
         """
         mask = accept[self.system_idx]
         delta = self.structure_factor_delta
+
+        def select(new: Array, old: Array) -> Array:
+            return where_broadcast_last(mask, new, old)
+
         return self.lens.focus(lambda cache: cache.structure_factor).apply(
             state,
-            lambda old_sf: jax.tree.map(
-                lambda new, old: where_broadcast_last(mask, new, old),
-                old_sf + delta,
-                old_sf,
-            ),
+            lambda old_sf: jax.tree.map(select, old_sf + delta, old_sf),
         )
 
 
@@ -209,8 +244,15 @@ type EwaldSelfInput = GraphPotentialInput[
 class EwaldLongRangeInput[State]:
     """Current particles and optional changed rows for a cached update.
 
-    ``changes_from_prev`` holds the previous and current values of the changed
-    rows; energy-only evaluation reads only these, derivatives ``point_cloud``.
+    Attributes:
+        point_cloud: Current particles and periodic cells.
+        parameters: Ewald screening, cutoffs and reciprocal shifts.
+        cache: Cached structure factors and prefactors; required with
+            ``changes_from_prev``.
+        cache_lens: Lens to the cache in the state; without it the energy
+            returns an identity patch.
+        changes_from_prev: Previous and current values of the changed rows;
+            energy-only evaluation reads only these, derivatives ``point_cloud``.
     """
 
     point_cloud: PointCloud[IsEwaldPointData, HasCell[Periodic3D]]
@@ -222,76 +264,79 @@ class EwaldLongRangeInput[State]:
     ) = None
 
     @property
-    def volume(self) -> Array:
-        """Cell volumes in Å³, shaped ``(n_systems,)``."""
+    def volume(self) -> units.Volume:
+        """Cell volumes, shaped ``(n_systems,)``."""
         return self.point_cloud.systems.data.cell.volume
 
     @property
-    def kvecs(self) -> Array:
+    def kvecs(self) -> units.Wavenumber:
         """Convert the stored integer shifts to Cartesian reciprocal vectors.
 
-        The result is in 1/Å, shaped ``(n_systems, n_kvecs, 3)``.
+        The result is shaped ``(n_systems, n_kvecs, 3)``.
         """
         sys_idx = self.point_cloud.systems.index
-        return triangular_3x3_matmul(
-            self.point_cloud.systems.data.cell.inverse_vectors.mT[:, None] * 2 * jnp.pi,
+        inverse = self.point_cloud.systems.data.cell.inverse_vectors
+        return units.einsum(
+            "...ij,...j->...i",
+            inverse[:, None] * 2 * jnp.pi,
             self.parameters.reciprocal_lattice_shifts[sys_idx],
-            lower=False,
         )
 
 
-def _self_energy(charge_squares: Array, alpha: Array) -> Array:
+def _self_energy(
+    charge_squares: ChargeSquared, alpha: units.Wavenumber
+) -> units.Energy:
     """Self energy shared by particle sums and molecular coefficients."""
-    return -charge_squares * alpha / jnp.sqrt(jnp.pi) * TO_STANDARD_UNITS
+    return -units.constants.k_e * charge_squares * alpha / jnp.sqrt(jnp.pi)
 
 
 def ewald_self_interaction_energy(
     inp: EwaldSelfInput,
-) -> WithPatch[Table[SystemId, Energy], IdPatch[Any]]:
+) -> WithPatch[Table[SystemId, units.Energy], IdPatch[Any]]:
     """Subtract each charge's interaction with its own Gaussian screening cloud.
 
     Args:
         inp: Particle graph and per-system screening parameters.
 
     Returns:
-        Per-system self-interaction energies in eV and an identity patch.
+        Per-system self-interaction energies, in the dtype of the positions, and
+        an identity patch.
     """
     sys_idx = inp.graph.systems.index
+    particles = inp.graph.particles.data
     energies = _self_energy(
-        inp.graph.particles.data.system.sum_over(inp.graph.particles.data.charges**2)[
-            sys_idx
-        ],
+        particles.system.sum_over(particles.charges**2)[sys_idx],
         inp.parameters.alpha[sys_idx],
-    )
+    ).astype(particles.positions.dtype)
     return WithPatch(Table.arange(energies, label=SystemId), IdPatch[Any]())
 
 
 def ewald_short_range_pair_kernel(
     parameters: EwaldParameters,
-    charges_i: Array,
-    charges_j: Array,
-    rij: Array,
-    r2: Array,
+    charges_i: units.Charge,
+    charges_j: units.Charge,
+    rij: units.Length,
+    r2: units.Area,
     system: Index[SystemId],
     /,
-) -> Array:
+) -> units.Energy:
     """Screened Coulomb pair kernel shared by graph and fused evaluation.
 
     Callers apply the cutoff; pair inputs broadcast to a common shape.
 
     Args:
         parameters: Per-system screening parameters.
-        charges_i: Left-particle charges in e.
-        charges_j: Right-particle charges in e.
+        charges_i: Left-particle charges.
+        charges_j: Right-particle charges.
         rij: Pair displacement vectors; unused by this radial kernel.
-        r2: Squared pair distances in Å².
+        r2: Squared pair distances.
         system: Left-particle system indices.
 
     Returns:
-        Pair energies in eV.
+        Pair energies ``k_e q_i q_j erfc(alpha r) / r``.
     """
     del rij
-    dists = jnp.sqrt(r2)
+    dists = units.sqrt(r2)
     alpha = parameters.alpha
     alpha_values = alpha.data[0] if alpha.size == 1 else alpha[system]
     argument = alpha_values * dists
@@ -299,13 +344,14 @@ def ewald_short_range_pair_kernel(
         # Direct erfc crashes the GPU fused kernel compiler.
         screened = (1.0 - jax.lax.erf(argument)) / dists
     elif argument.dtype == jnp.float64:
-        screened = erfc_over(argument, dists)
+        screened = units.apply(erfc_over, argument, dists, dim=units.WAVENUMBER)
     else:
         screened = jax.lax.erfc(argument) / dists
-    return TO_STANDARD_UNITS * charges_i * charges_j * screened
+    k_e = units.constants.k_e.astype(screened.dtype)
+    return k_e * charges_i * charges_j * screened
 
 
-ewald_short_range_pair = PairEnergy[EwaldParameters, IsEwaldPointData, Array](
+ewald_short_range_pair = PairEnergy[EwaldParameters, IsEwaldPointData, units.Charge](
     kernel=ewald_short_range_pair_kernel,
     features=lambda p: p.charges,
     cutoffs=lambda p: p.cutoff,
@@ -318,8 +364,10 @@ ewald_short_range_energy = GraphPairEnergy(ewald_short_range_pair)
 """Ewald short-range graph evaluator derived from the shared pair term."""
 
 
-def long_range(inp: EwaldLongRangeInput[Any], structure_factor: Array) -> Energy:
-    """Compute the unscaled reciprocal sum ``sum_k P(k) |S(k)|²``.
+def long_range(
+    inp: EwaldLongRangeInput[Any], structure_factor: units.Charge
+) -> units.Energy:
+    """Compute the reciprocal energy ``k_e sum_k P(k) |S(k)|²``.
 
     Args:
         inp: System cells, reciprocal-space parameters and, for incremental
@@ -327,18 +375,19 @@ def long_range(inp: EwaldLongRangeInput[Any], structure_factor: Array) -> Energy
         structure_factor: Real/imaginary structure factors, shaped ``(n_systems, n_kvecs, 2)``.
 
     Returns:
-        Per-system reciprocal sums before ``TO_STANDARD_UNITS`` scaling,
-        excluding the neutralizing-background correction.
+        Per-system reciprocal energies, excluding the neutralizing-background
+        correction.
     """
     if inp.changes_from_prev is None:
         weights = prefactor(inp)
     else:
         assert inp.cache is not None, "Cache required for structure factor update"
         weights = _cached_prefactor(inp.cache.prefactor, *_prefactor_args(inp))
-    return jnp.sum(weights * jnp.sum(structure_factor**2, axis=-1), axis=-1)
+    reciprocal = units.sum(weights * units.sum(structure_factor**2, axis=-1), axis=-1)
+    return units.constants.k_e * reciprocal
 
 
-def prefactor(inp: EwaldLongRangeInput[Any]) -> Array:
+def prefactor(inp: EwaldLongRangeInput[Any]) -> units.Wavenumber:
     """Weights ``2π/V exp(-k²/(4α²))/k²``, zero outside the reciprocal cutoff.
 
     Double contributions with nonzero first lattice coefficient for the omitted
@@ -353,9 +402,12 @@ def prefactor(inp: EwaldLongRangeInput[Any]) -> Array:
     return _prefactor(*_prefactor_args(inp))
 
 
-def _prefactor_args(
-    inp: EwaldLongRangeInput[Any],
-) -> tuple[Array, Array, Array, Array, Array]:
+type _PrefactorArgs = tuple[
+    units.Wavenumber, units.Wavenumber, units.Wavenumber, units.Volume, Array
+]
+
+
+def _prefactor_args(inp: EwaldLongRangeInput[Any]) -> _PrefactorArgs:
     sys_idx = inp.point_cloud.systems.index
     params = inp.parameters
     return (
@@ -368,12 +420,16 @@ def _prefactor_args(
 
 
 def _prefactor(
-    kvecs: Array, alpha: Array, k_max: Array, volume: Array, leading_zero: Array
-) -> Array:
-    k_squared = jnp.sum(kvecs**2, axis=-1)
-    mask = k_squared > 0
+    kvecs: units.Wavenumber,
+    alpha: units.Wavenumber,
+    k_max: units.Wavenumber,
+    volume: units.Volume,
+    leading_zero: Array,
+) -> units.Wavenumber:
+    k_squared = units.sum(kvecs**2, axis=-1)
+    mask = k_squared.value > 0
     mask &= k_squared <= k_max[:, None] ** 2
-    k_squared = jnp.where(mask, k_squared, 1)
+    k_squared = units.where(mask, k_squared, units.ones_like(k_squared))
     result = (
         (2 * jnp.pi)
         / volume[:, None]
@@ -381,35 +437,60 @@ def _prefactor(
         / k_squared
     )
     result = (2 - leading_zero) * result
-    return jnp.where(mask, result, 0.0)
+    return units.where(mask, result, units.zeros_like(result))
+
+
+def _is_zero_tangent(tangent: object) -> bool:
+    """Whether a ``symbolic_zeros`` tangent carries no perturbation.
+
+    A quantity is a pytree node, so its unperturbed tangent arrives as a
+    quantity whose magnitudes are the ``SymbolicZero``.
+
+    Args:
+        tangent: A tangent handed to a ``custom_jvp`` rule.
+
+    Returns:
+        Whether the tangent is symbolically zero.
+    """
+    inner = tangent.v if units.is_quantity(tangent) else tangent
+    return isinstance(inner, jax.custom_derivatives.SymbolicZero)
 
 
 @jax.custom_jvp
-def _cached_prefactor(cached: Array, *args: Array) -> Array:
+def _cached_prefactor(
+    cached: units.Wavenumber, *args: *_PrefactorArgs
+) -> units.Wavenumber:
     """Cached ``prefactor`` weights; the tangent is that of ``_prefactor(*args)``."""
     return cached
 
 
 @_cached_prefactor.defjvp
 def _cached_prefactor_jvp(
-    primals: tuple[Array, ...], tangents: tuple[Array, ...]
-) -> tuple[Array, Array]:
+    primals: tuple[units.Wavenumber, *_PrefactorArgs],
+    tangents: tuple[units.Wavenumber, *_PrefactorArgs],
+) -> tuple[units.Wavenumber, units.Wavenumber]:
     return primals[0], jax.jvp(_prefactor, primals[1:], tangents[1:])[1]
 
 
 def _changed_particle_rows(
     batch_mask: Index[SystemId],
     changes: WithIndices[ParticleId, tuple[IsEwaldPointData, IsEwaldPointData]],
-) -> tuple[Array, Array, Index[SystemId]]:
+) -> tuple[units.Length, units.Charge, Index[SystemId]]:
     """Pair changed current rows with negated previous charges; drop invalid probes."""
     previous, current = changes.data
     system = Index.concatenate(current.system, previous.system)
     system = system.apply_mask(jnp.tile(changes.indices.valid_mask, 2))
     return (
-        jnp.concatenate((current.positions, previous.positions)),
-        jnp.concatenate((current.charges, -previous.charges)),
+        units.concatenate((current.positions, previous.positions)),
+        units.concatenate((current.charges, -previous.charges)),
         system.update_labels(batch_mask.keys, allow_missing=True),
     )
+
+
+# Differentiable structure-factor inputs: positions, charges, k-vectors, inverse cells.
+type _StructureFactorPrimals = tuple[
+    units.Length, units.Charge, units.Wavenumber, units.Wavenumber
+]
 
 
 @functools.partial(
@@ -423,16 +504,16 @@ def _changed_particle_rows(
     ),
 )
 def _structure_factor(
-    positions: Array,
-    charges: Array,
-    kvecs: Array,
-    inverse_vectors: Array,
+    positions: units.Length,
+    charges: units.Charge,
+    kvecs: units.Wavenumber,
+    inverse_vectors: units.Wavenumber,
     batch_mask: Index[SystemId],
     bound: ReciprocalGridBound,
     particle_chunk_size: int,
     k_chunk_size: int,
     grid_index: Array | np.ndarray | None,
-) -> Array:
+) -> units.Charge:
     """Evaluate S(k) from all current particles."""
     return _structure_factor_full(
         positions,
@@ -459,17 +540,17 @@ def _structure_factor(
     ),
 )
 def _structure_factor_delta(
-    positions: Array,
-    charges: Array,
-    kvecs: Array,
-    inverse_vectors: Array,
+    positions: units.Length,
+    charges: units.Charge,
+    kvecs: units.Wavenumber,
+    inverse_vectors: units.Wavenumber,
     batch_mask: Index[SystemId],
     bound: ReciprocalGridBound,
     particle_chunk_size: int,
     k_chunk_size: int,
     grid_index: Array | np.ndarray | None,
     changes: WithIndices[ParticleId, tuple[IsEwaldPointData, IsEwaldPointData]],
-) -> Array:
+) -> units.Charge:
     """Signed new-minus-old S(k) contribution of the changed particles.
 
     ``changes`` holds the previous and current values of the changed rows.
@@ -497,9 +578,9 @@ def _full_structure_factor_jvp(
     particle_chunk_size: int,
     k_chunk_size: int,
     grid_index: Array | np.ndarray | None,
-    primals: tuple[Array, Array, Array, Array],
-    tangents: tuple[Array, Array, Array, Array],
-) -> tuple[Array, Array]:
+    primals: _StructureFactorPrimals,
+    tangents: _StructureFactorPrimals,
+) -> tuple[units.Charge, units.Charge]:
     """Differentiate all current particles, even when values use an incremental cache.
 
     Each kernel uses either k-vectors or inverse cells, counting cell dependence
@@ -515,15 +596,11 @@ def _full_structure_factor_jvp(
         grid_index=grid_index,
     )
     # Absent tangents must not trigger charge or cell derivative work.
-    active = tuple(
-        i
-        for i, t in enumerate(tangents)
-        if not isinstance(t, jax.custom_derivatives.SymbolicZero)
-    )
+    active = tuple(i for i, t in enumerate(tangents) if not _is_zero_tangent(t))
 
-    def active_full(*args: Array) -> Array:
-        inputs = list(primals)
-        for i, value in zip(active, args):
+    def active_full(*args: object) -> units.Charge:
+        inputs: list[Any] = list(primals)
+        for i, value in zip(active, args, strict=True):
             inputs[i] = value
         return full(*inputs)
 
@@ -541,9 +618,9 @@ def _structure_factor_jvp(
     particle_chunk_size: int,
     k_chunk_size: int,
     grid_index: Array | np.ndarray | None,
-    primals: tuple[Array, Array, Array, Array],
-    tangents: tuple[Array, Array, Array, Array],
-) -> tuple[Array, Array]:
+    primals: _StructureFactorPrimals,
+    tangents: _StructureFactorPrimals,
+) -> tuple[units.Charge, units.Charge]:
     value, tangent = _full_structure_factor_jvp(
         batch_mask,
         bound,
@@ -568,9 +645,9 @@ def _structure_factor_delta_jvp(
     k_chunk_size: int,
     grid_index: Array | np.ndarray | None,
     changes: WithIndices[ParticleId, tuple[IsEwaldPointData, IsEwaldPointData]],
-    primals: tuple[Array, Array, Array, Array],
-    tangents: tuple[Array, Array, Array, Array],
-) -> tuple[Array, Array]:
+    primals: _StructureFactorPrimals,
+    tangents: _StructureFactorPrimals,
+) -> tuple[units.Charge, units.Charge]:
     _, tangent = _full_structure_factor_jvp(
         batch_mask,
         bound,
@@ -604,7 +681,7 @@ class _StructureFactorStatic(NamedTuple):
 
 def _structure_factor_args(
     inp: EwaldLongRangeInput[Any],
-) -> tuple[tuple[Array, Array, Array, Array], _StructureFactorStatic]:
+) -> tuple[_StructureFactorPrimals, _StructureFactorStatic]:
     # Structure factors and their k-vectors are evaluated in reciprocal_dtype.
     inp = bind(inp, lambda x: x.point_cloud).apply(
         lambda cloud: astype_floating(cloud, inp.parameters.reciprocal_dtype)
@@ -635,7 +712,7 @@ def _structure_factor_args(
     return primals, static
 
 
-def structure_factor_delta(inp: EwaldLongRangeInput[Any]) -> Array:
+def structure_factor_delta(inp: EwaldLongRangeInput[Any]) -> units.Charge:
     """Signed structure-factor change from the input's previous particle values.
 
     Args:
@@ -655,7 +732,7 @@ def structure_factor_delta(inp: EwaldLongRangeInput[Any]) -> Array:
 
 
 def _cache_patch[State](
-    inp: EwaldLongRangeInput[State], update: KahanSummand[Array] | Array
+    inp: EwaldLongRangeInput[State], update: KahanSummand[units.Charge] | units.Charge
 ) -> Patch[State]:
     """Patch storing a full S(k) or adding a delta; identity without a cache lens."""
     if inp.cache_lens is None:
@@ -668,7 +745,7 @@ def _cache_patch[State](
 
 def structure_factor[State](
     inp: EwaldLongRangeInput[State],
-) -> tuple[KahanSummand[Array], Patch[State]]:
+) -> tuple[KahanSummand[units.Charge], Patch[State]]:
     """Return the full or incrementally updated structure factor and cache patch.
 
     Args:
@@ -687,42 +764,48 @@ def structure_factor[State](
     return inp.cache.structure_factor + delta, _cache_patch(inp, delta)
 
 
-def _net_charge_energy(net_charge: Array, alpha: Array, volume: Array) -> Array:
-    """Background energy shared by particle sums and molecular coefficients."""
-    return -jnp.pi / (2 * volume * alpha**2) * net_charge**2 * TO_STANDARD_UNITS
+def _net_charge_scale(
+    alpha: units.Wavenumber, volume: units.Volume
+) -> EnergyPerChargeSquared:
+    """Background energy per squared net charge, ``-k_e π / (2 V α²)``."""
+    return -units.constants.k_e * jnp.pi / (2 * volume * alpha**2)
 
 
 def ewald_net_charge_energy(
     inp: EwaldSelfInput,
-) -> WithPatch[Table[SystemId, Energy], IdPatch[Any]]:
-    """Uniform neutralizing-background correction ``-π Q² / (2 V α²)`` per system.
+) -> WithPatch[Table[SystemId, units.Energy], IdPatch[Any]]:
+    """Uniform neutralizing-background correction ``-k_e π Q² / (2 V α²)`` per system.
 
     Args:
         inp: Particle graph and per-system screening parameters.
 
     Returns:
-        Per-system neutralizing-background energies in eV and an identity patch.
+        Per-system neutralizing-background energies, in the dtype of the
+        positions, and an identity patch.
     """
     sys_idx = inp.graph.systems.index
     particles = inp.graph.particles.data
-    energies = _net_charge_energy(
-        particles.system.sum_over(particles.charges)[sys_idx],
-        inp.parameters.alpha[sys_idx],
-        inp.graph.systems.data.cell.volume,
-    )
+    net_charge = particles.system.sum_over(particles.charges)[sys_idx]
+    energies = (
+        _net_charge_scale(
+            inp.parameters.alpha[sys_idx], inp.graph.systems.data.cell.volume
+        )
+        * net_charge**2
+    ).astype(particles.positions.dtype)
     return WithPatch(Table.arange(energies, label=SystemId), IdPatch[Any]())
 
 
 def ewald_long_range_energy[State](
     inp: EwaldLongRangeInput[State],
-) -> WithPatch[Table[SystemId, Energy], Patch[State]]:
+) -> WithPatch[Table[SystemId, units.Energy], Patch[State]]:
     """Reciprocal energy with an acceptance cache patch.
 
     Args:
         inp: Current particles, reciprocal parameters and optional incremental cache.
 
     Returns:
-        Per-system energies in eV with the structure-factor acceptance patch.
+        Per-system energies, in the dtype of the positions, with the
+        structure-factor acceptance patch.
     """
     if inp.changes_from_prev is not None and inp.cache is not None:
         delta = structure_factor_delta(inp)
@@ -735,7 +818,8 @@ def ewald_long_range_energy[State](
     assert energy.shape == (inp.point_cloud.batch_size,), (
         f"Expected energy shape {(inp.point_cloud.batch_size,)} but got {energy.shape}."
     )
-    return WithPatch(Table.arange(energy * TO_STANDARD_UNITS, label=SystemId), patch)
+    dtype = inp.point_cloud.particles.data.positions.dtype
+    return WithPatch(Table.arange(energy.astype(dtype), label=SystemId), patch)
 
 
 @dataclass
@@ -743,7 +827,16 @@ class EwaldLongRangeComposer[
     State,
     Ptch: Patch[Any],
 ]:
-    """Build current particles and retain previous values for incremental updates."""
+    """Build current particles and retain previous values for incremental updates.
+
+    Attributes:
+        particles: View of the particle table with charges and positions.
+        systems: View of the system table with periodic cells.
+        probe: Returns the particle rows a patch changes; ``None`` disables
+            incremental updates.
+        parameters: View of the Ewald parameters.
+        cache: Lens to the structure-factor cache; ``None`` disables caching.
+    """
 
     particles: View[State, Table[ParticleId, IsEwaldPointData]] = field(static=True)
     systems: View[State, Table[SystemId, HasCell[Periodic3D]]] = field(static=True)
@@ -866,7 +959,9 @@ def make_ewald_short_range_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -917,7 +1012,9 @@ def make_ewald_long_range_potential[
             parameters=parameter_lens,
             cache=cache_lens,
         ),
-        gradient_lens=lens(lambda x: x.point_cloud).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.point_cloud, cls=EwaldLongRangeInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens.focus(lambda x: x.long_range) if cache_lens else None,
         hessian_idx_view=hessian_idx_view,
@@ -988,7 +1085,9 @@ def make_ewald_self_interaction_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1039,10 +1138,8 @@ def make_ewald_net_charge_potential[
         charges = composition.sum_particles(
             particles.data.charges, composition.templates.charges
         )
-        scale = _net_charge_energy(
-            jnp.ones(systems.size),
-            parameter_view(initial).alpha[systems.index],
-            systems.data.cell.volume,
+        scale = _net_charge_scale(
+            parameter_view(initial).alpha[systems.index], systems.data.cell.volume
         )
         return composition.potential(
             scale[:, None, None] * charges[:, :, None] * charges[:, None, :],
@@ -1064,7 +1161,9 @@ def make_ewald_net_charge_potential[
                 parameter_view=parameter_view,
             )
         ),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -1076,8 +1175,8 @@ def make_ewald_net_charge_potential[
 class _EwaldAtomicParticles:
     """Particle view with inclusion groups and per-particle self-exclusion."""
 
-    positions: Array
-    charges: Array
+    positions: units.Length
+    charges: units.Charge
     system: Index[SystemId]
     inclusion: Index[InclusionId]
     exclusion: Index[ExclusionId]
@@ -1149,7 +1248,7 @@ def _exclusion_coefficients[State](
     composition: RigidBodyComposition[State, IsChargedTemplate],
     particles: IsEwaldPointData,
     systems: Table[SystemId, HasCell[Periodic3D]],
-) -> tuple[Array, Array]:
+) -> tuple[units.Energy, Array]:
     """Template energies per system and motif, and whether rigid moves keep them.
 
     They are usable when every template fits within half the narrowest cell
@@ -1157,26 +1256,31 @@ def _exclusion_coefficients[State](
     carries exclusions.
     """
     templates, motif = composition.templates, composition.template_motif
-    distance = jnp.linalg.norm(
+    distance = units.norm(
         templates.positions[:, None] - templates.positions[None, :], axis=-1
     )
     same_motif = jnp.equal(*Index.match(motif[:, None], motif[None, :]))
-    diameter = jnp.where(same_motif, distance, 0).max(initial=0)
+
+    def largest_in_motif(d: Array) -> Array:
+        return jnp.where(same_motif, d, 0).max(initial=0)
+
+    diameter = units.apply(largest_in_motif, distance)
     fixed_exclusions = (
         composition.fixed_system.valid_mask & particles.exclusion.valid_mask
     ).any()
     half_height = systems.data.cell.perpendicular_lengths.min() / 2
     usable = (diameter < half_height) & ~fixed_exclusions
     mask = same_motif & ~jnp.eye(len(distance), dtype=bool)
-    pair_energy = jnp.where(
-        mask,
-        coulomb_pair_energy(
-            templates.charges[:, None], templates.charges, jnp.where(mask, distance, 1)
-        ),
-        0,
+    pair_energy = coulomb_pair_energy(
+        templates.charges[:, None],
+        templates.charges,
+        units.where(mask, distance, units.ones_like(distance)),
     )
+    pair_energy = units.where(mask, pair_energy, units.zeros_like(pair_energy))
     per_motif = motif.sum_over(pair_energy.sum(axis=1)).data / 2
-    coefficients = jnp.zeros((len(systems), 1 + motif.num_labels))
+    coefficients = units.zeros_like(
+        per_motif, shape=(len(systems), 1 + motif.num_labels)
+    )
     return coefficients.at[:, 1:].set(per_motif), usable
 
 
@@ -1184,7 +1288,7 @@ def _molecular_exclusion_coefficients[State](
     composition: RigidBodyComposition[State, IsChargedTemplate],
     particles: IsEwaldPointData,
     systems: Table[SystemId, HasCell[Periodic3D]],
-) -> Array | None:
+) -> units.Energy | None:
     """Prepare template energies when rigid moves preserve minimum-image distances."""
     coefficients, usable = _exclusion_coefficients(composition, particles, systems)
     return coefficients if bool(usable) else None
@@ -1244,9 +1348,11 @@ def make_ewald_exclusion_correction_potential[
         probe=excl_probe,
     )
     exclusion_correction = PotentialFromEnergy(
-        energy_fn=_pairwise_coulomb_energy,
+        energy_fn=pairwise_coulomb_energy,
         composer=LocalSumComposer(GraphInputConstructor(excl_rg, lambda x: None)),
-        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
+        gradient_lens=lens(lambda x: x.graph, cls=GraphPotentialInput).nest(
+            gradient_lens
+        ),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,

@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import Protocol
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
@@ -19,6 +18,7 @@ from kups.application.mcmc.data import (
     MotifParticles,
     StressResult,
 )
+from kups.core import units
 from kups.core.capacity import Capacity
 from kups.core.data import Buffered, Index, Table
 from kups.core.data.wrappers import WithCache
@@ -27,6 +27,7 @@ from kups.core.potential import EmptyType, PotentialOut
 from kups.core.propagator import StateProperty
 from kups.core.storage import EveryNStep, Once, WriterGroupConfig
 from kups.core.typing import GroupId, MotifId, MotifParticleId, ParticleId, SystemId
+from kups.core.units import catalog as u
 from kups.core.utils.jax import dataclass
 from kups.core.utils.kahan import KahanSummand
 from kups.mcmc.widom import WidomStatistics
@@ -48,13 +49,17 @@ class IsMCMCState(Protocol):
     @property
     def motifs(self) -> Table[MotifParticleId, MotifParticles]: ...
     @property
-    def translation_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def translation_params(
+        self,
+    ) -> Table[SystemId, ParameterSchedulerState[units.Length]]: ...
     @property
-    def rotation_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def rotation_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
     @property
-    def reinsertion_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def reinsertion_params(
+        self,
+    ) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
     @property
-    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
     @property
     def lj_parameters(
         self,
@@ -74,6 +79,11 @@ class MCMCFixedData:
 
     Contains the host framework particles (which never change) and
     system-level thermodynamic state.
+
+    Attributes:
+        systems: Per-system thermodynamic state and cell.
+        motifs: Adsorbate template atoms.
+        host_particles: Host framework particles.
     """
 
     systems: Table[SystemId, MCMCSystems]
@@ -83,15 +93,40 @@ class MCMCFixedData:
 
 @dataclass
 class MCMCSystemStepData:
-    """Per-system, per-cycle data: energies, move statistics, and stress."""
+    """Per-system, per-cycle data: energies, move statistics, and stress.
 
-    potential_energy: Array
-    lj_energy: Array
-    ewald_short_range_energy: Array
-    ewald_long_range_energy: Array
-    ewald_self_energy: Array
-    ewald_exclusion_energy: Array
-    translation_step_width: Array
+    Every array holds one entry per system.
+
+    Attributes:
+        potential_energy: Total potential energy.
+        lj_energy: Lennard-Jones energy.
+        ewald_short_range_energy: Ewald real-space energy.
+        ewald_long_range_energy: Ewald reciprocal-space energy plus the
+            net-charge correction.
+        ewald_self_energy: Ewald self-interaction energy.
+        ewald_exclusion_energy: Ewald intramolecular exclusion correction.
+        translation_step_width: Current translation step width.
+        rotation_step_width: Current rotation magnitude, from 0 (none) to 1
+            (fully random).
+        translation_acceptance: Translation acceptance rate over the scheduler
+            history window.
+        rotation_acceptance: Rotation acceptance rate over the scheduler history
+            window.
+        reinsertion_acceptance: Reinsertion acceptance rate over the scheduler
+            history window.
+        exchange_acceptance: Insertion/deletion acceptance rate over the
+            scheduler history window.
+        guest_stress: Guest stress tensor components, each shape
+            ``(n_systems, 3, 3)``; zeros when stress is not computed.
+    """
+
+    potential_energy: units.Energy
+    lj_energy: units.Energy
+    ewald_short_range_energy: units.Energy
+    ewald_long_range_energy: units.Energy
+    ewald_self_energy: units.Energy
+    ewald_exclusion_energy: units.Energy
+    translation_step_width: units.Length
     rotation_step_width: Array
     translation_acceptance: Array
     rotation_acceptance: Array
@@ -102,7 +137,14 @@ class MCMCSystemStepData:
 
 @dataclass
 class MCMCStepData:
-    """Per-cycle MCMC data: adsorbate positions, energies, and move statistics."""
+    """Per-cycle MCMC data: adsorbate positions, energies, and move statistics.
+
+    Attributes:
+        particles: Adsorbate particle buffer, padding rows included.
+        groups: Molecular group buffer.
+        particle_count: Number of adsorbate molecules per ``(system, motif)``.
+        systems: Per-system energies, move statistics, and stress.
+    """
 
     particles: Table[ParticleId, MCMCParticles]
     groups: Table[GroupId, MCMCGroup]
@@ -112,7 +154,12 @@ class MCMCStepData:
 
 @dataclass
 class MCMCLoggedData[S]:
-    """HDF5 writer group layout: one-shot host data + per-cycle adsorbate data."""
+    """HDF5 writer group layout: one-shot host data + per-cycle adsorbate data.
+
+    Attributes:
+        fixed: Writer for the data logged once at the start.
+        per_step: Writer for the data logged every cycle.
+    """
 
     fixed: WriterGroupConfig[S, MCMCFixedData]
     per_step: WriterGroupConfig[S, MCMCStepData]
@@ -162,7 +209,7 @@ def make_mcmc_logged_data[S: IsMCMCState](
         if stress_fn is not None:
             guest_stress = stress_fn(jax.random.key(0), state)
         else:
-            z = jnp.zeros((len(state.systems), 3, 3))
+            z = units.zeros((len(state.systems), 3, 3), u.eV / u.angstrom**3)
             guest_stress = Table(state.systems.keys, StressResult(z, z, z))
         sys_keys = state.systems.keys
         system_step = MCMCSystemStepData(
@@ -215,7 +262,11 @@ class IsWidomState(IsMCMCState, Protocol):
 
 @dataclass
 class WidomFixedData:
-    """One-shot Widom-run metadata: per-system thermodynamic state."""
+    """One-shot Widom-run metadata: per-system thermodynamic state.
+
+    Attributes:
+        systems: Per-system thermodynamic state and cell.
+    """
 
     systems: Table[SystemId, MCMCSystems]
 
@@ -223,7 +274,13 @@ class WidomFixedData:
 @dataclass
 class WidomLoggedData[S]:
     """HDF5 writer layout for ``kups_mcmc_widom``: thermo state once, cumulative
-    ``WidomStatistics`` snapshot per cycle."""
+    ``WidomStatistics`` snapshot per cycle.
+
+    Attributes:
+        fixed: Writer for the thermodynamic state, logged once.
+        per_step: Writer for the cumulative per-system Widom statistics, logged
+            every cycle.
+    """
 
     fixed: WriterGroupConfig[S, WidomFixedData]
     per_step: WriterGroupConfig[S, Table[SystemId, WidomStatistics]]

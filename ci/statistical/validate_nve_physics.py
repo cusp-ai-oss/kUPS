@@ -19,11 +19,16 @@ from pathlib import Path
 import numpy as np
 
 from kups.application.md.logging import MDLoggedData
-from kups.core.constants import BOLTZMANN_CONSTANT
+from kups.core import units
 from kups.core.storage import HDF5StorageReader
+from kups.core.units import catalog as u
 
 # Physical constants for validation
 ARGON_MASS_AMU = 39.948  # Atomic mass of argon
+
+
+type Metrics = dict[str, float]
+"""Named diagnostics a check reports alongside its verdict."""
 
 
 def validate_energy_conservation(
@@ -31,7 +36,7 @@ def validate_energy_conservation(
     n_atoms: int,
     max_drift_per_atom_per_step: float = 1e-8,
     max_relative_fluctuation: float = 5e-4,
-) -> tuple[bool, dict]:
+) -> tuple[bool, Metrics]:
     """Validate energy conservation in NVE simulation.
 
     For a symplectic integrator, energy oscillates around a shadow Hamiltonian
@@ -40,6 +45,15 @@ def validate_energy_conservation(
     2. Bounded fluctuations: relative std(E)/|<E>| < 0.05%
 
     These thresholds are appropriate for typical MD timesteps (1-2 fs).
+
+    Args:
+        total_energy: Total energy per step in eV.
+        n_atoms: Number of atoms.
+        max_drift_per_atom_per_step: Largest allowed drift in eV/atom/step.
+        max_relative_fluctuation: Largest allowed std(E)/|<E>|.
+
+    Returns:
+        Whether both checks pass, and the drift and fluctuation metrics.
     """
     n_steps = len(total_energy)
     steps = np.arange(n_steps)
@@ -75,20 +89,33 @@ def validate_equipartition(
     temperature: np.ndarray,
     degrees_of_freedom: int,
     rtol: float = 0.02,
-) -> tuple[bool, dict]:
+) -> tuple[bool, Metrics]:
     """Validate equipartition theorem: <KE> = (DOF/2) * k_B * T.
 
     For a system in thermal equilibrium, the average kinetic energy
     should equal (DOF/2) * k_B * T.
+
+    Args:
+        kinetic_energy: Kinetic energy per step in eV.
+        temperature: Temperature per step in K.
+        degrees_of_freedom: Number of kinetic degrees of freedom.
+        rtol: Largest allowed relative error of <KE>.
+
+    Returns:
+        Whether <KE> matches equipartition, and the compared energies.
     """
-    mean_ke = np.mean(kinetic_energy)
-    mean_temp = np.mean(temperature)
+    mean_ke = float(np.mean(kinetic_energy))
+    mean_temp = float(np.mean(temperature))
 
     # Expected KE from equipartition
-    expected_ke = 0.5 * degrees_of_freedom * BOLTZMANN_CONSTANT * mean_temp
+    expected_ke = float(
+        (0.5 * degrees_of_freedom * units.constants.k_B * mean_temp * u.K).to(u.eV)
+    )
 
     # Temperature from KE (should be consistent)
-    temp_from_ke = 2 * mean_ke / (degrees_of_freedom * BOLTZMANN_CONSTANT)
+    temp_from_ke = float(
+        (2 * mean_ke * u.eV / (degrees_of_freedom * units.constants.k_B)).to(u.K)
+    )
 
     relative_error = (
         abs(mean_ke - expected_ke) / expected_ke if expected_ke != 0 else 0.0
@@ -109,12 +136,21 @@ def validate_temperature_fluctuations(
     temperature: np.ndarray,
     degrees_of_freedom: int,
     max_ratio: float = 0.95,
-) -> tuple[bool, dict]:
+) -> tuple[bool, Metrics]:
     """Validate temperature fluctuations are smaller than canonical ensemble.
 
     For the canonical ensemble: <(dT)^2> / <T>^2 = 2 / DOF
     For microcanonical (NVE), fluctuations MUST be smaller since total energy
     is fixed. This is a fundamental property of the microcanonical ensemble.
+
+    Args:
+        temperature: Temperature per step in K.
+        degrees_of_freedom: Number of kinetic degrees of freedom.
+        max_ratio: Largest allowed ratio of measured to canonical relative
+            variance.
+
+    Returns:
+        Whether the fluctuations are below canonical, and the variance metrics.
     """
     mean_temp = np.mean(temperature)
     temp_var = np.var(temperature)
@@ -146,11 +182,22 @@ def validate_pressure_virial(
     kinetic_energy: np.ndarray,
     volume: float,
     max_pressure_cv: float = 0.5,
-) -> tuple[bool, dict]:
+) -> tuple[bool, Metrics]:
     """Check pressure consistency with virial theorem.
 
-    Ideal gas contribution: P_ideal = N * k_B * T / V = 2/3 * KE / V
-    The excess pressure from interactions should be stable (bounded fluctuations).
+    The logged stress is the configurational (virial) part, so ``pressure`` is the
+    excess over the ideal gas, P_ideal = N * k_B * T / V = 2/3 * KE / V, and the
+    total is their sum. The excess should be stable (bounded fluctuations).
+
+    Args:
+        pressure: Configurational pressure per step in eV/Å³.
+        kinetic_energy: Kinetic energy per step in eV.
+        volume: Cell volume in Å³.
+        max_pressure_cv: Largest allowed coefficient of variation of the pressure.
+
+    Returns:
+        Whether the pressure is finite with bounded fluctuations, and the
+        pressure metrics.
     """
     mean_pressure = float(np.mean(pressure))
     std_pressure = float(np.std(pressure))
@@ -158,7 +205,7 @@ def validate_pressure_virial(
 
     # Ideal gas pressure contribution
     ideal_pressure = 2 * mean_ke / (3 * volume)
-    excess_pressure = mean_pressure - ideal_pressure
+    total_pressure = mean_pressure + ideal_pressure
 
     # Pressure coefficient of variation should be bounded
     # (large CV indicates numerical instability or unphysical behavior)
@@ -169,9 +216,9 @@ def validate_pressure_virial(
     passed = finite_ok and cv_ok
 
     return passed, {
-        "mean_pressure_Pa": mean_pressure,
-        "ideal_gas_pressure_Pa": ideal_pressure,
-        "excess_pressure_Pa": excess_pressure,
+        "mean_pressure": mean_pressure,
+        "ideal_gas_pressure": ideal_pressure,
+        "total_pressure": total_pressure,
         "pressure_std": std_pressure,
         "pressure_cv": pressure_cv,
         "max_pressure_cv": max_pressure_cv,
@@ -179,6 +226,11 @@ def validate_pressure_virial(
 
 
 def main() -> int:
+    """Report every NVE physics check for the simulation output.
+
+    Returns:
+        Zero when every check passes.
+    """
     parser = argparse.ArgumentParser(
         description="Validate MD simulation against physical properties"
     )
@@ -206,19 +258,23 @@ def main() -> int:
         init_data = reader.focus_group(lambda state: state.init)[...]
         step_data = reader.focus_group(lambda state: state.step)[...]
 
-    positions = np.asarray(init_data.atoms.data.positions)
+    positions = np.asarray(init_data.atoms.data.positions.to(u.angstrom))
     dof = float(3 * positions.shape[0] - 3)
-    lattice = np.asarray(init_data.systems.data.cell.vectors[0])
-    potential_energy = np.asarray(step_data.potential_energy).flatten()
-    kinetic_energy = np.asarray(step_data.kinetic_energy).flatten()
-    stress_tensor = np.asarray(step_data.stress_tensor).reshape(-1, 3, 3)
+    lattice = np.asarray(init_data.systems.data.cell.vectors[0].to(u.angstrom))
+    potential_energy = np.asarray(step_data.potential_energy.to(u.eV)).flatten()
+    kinetic_energy = np.asarray(step_data.kinetic_energy.to(u.eV)).flatten()
+    stress_tensor = np.asarray(
+        step_data.stress_tensor.to(u.eV / u.angstrom**3)
+    ).reshape(-1, 3, 3)
 
     n_atoms = positions.shape[0]
     n_steps = len(potential_energy)
     volume = abs(np.linalg.det(lattice))
 
     total_energy = potential_energy + kinetic_energy
-    temperature = 2 * kinetic_energy / (BOLTZMANN_CONSTANT * dof)
+    temperature = np.asarray(
+        (2 * step_data.kinetic_energy / (units.constants.k_B * dof)).to(u.K)
+    ).flatten()
     pressure = np.trace(stress_tensor, axis1=-2, axis2=-1) / 3
 
     print(f"MD Physics Validation: {args.hdf5_path.name}")
@@ -264,9 +320,9 @@ def main() -> int:
     passed, info = validate_pressure_virial(pressure, kinetic_energy, volume)
     status = "PASS" if passed else "FAIL"
     print(f"4. Pressure Consistency: {status}")
-    print(f"   <P>: {info['mean_pressure_Pa']:.4e} Pa")
-    print(f"   Ideal gas P: {info['ideal_gas_pressure_Pa']:.4e} Pa")
-    print(f"   Excess P: {info['excess_pressure_Pa']:.4e} Pa")
+    print(f"   <P_conf>: {info['mean_pressure']:.4e} eV/A^3")
+    print(f"   Ideal gas P: {info['ideal_gas_pressure']:.4e} eV/A^3")
+    print(f"   Total P: {info['total_pressure']:.4e} eV/A^3")
     print(
         f"   Pressure CV: {info['pressure_cv']:.4f} (max: {info['max_pressure_cv']:.2f})"
     )

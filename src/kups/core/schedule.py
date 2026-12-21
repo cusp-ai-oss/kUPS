@@ -119,9 +119,9 @@ class ConstantSchedule[Value](Schedule[Array, Value]):
 
     Example:
         ```python
-        schedule = ConstantSchedule(value=jnp.array(300.0))
-        # Always returns 300.0 regardless of step or current value
-        new_temp = schedule(step, current_temp)  # Returns 300.0
+        schedule = ConstantSchedule(value=300.0 * u.K)
+        # Always returns 300 K regardless of step or current value
+        new_temp = schedule(step, current_temp)  # Returns 300 K
         ```
     """
 
@@ -154,9 +154,13 @@ class IncrementSchedule[Value](Schedule[Any, Value]):
 
     increment: Value
 
-    def __call__(self, input: Any, current: Value) -> Value:
+    def __call__(self, input: object, current: Value) -> Value:
         del input  # Unused
-        return jax.tree.map(lambda c, i: c + i, current, self.increment)
+
+        def add(c: Array, i: Array) -> Array:
+            return c + i
+
+        return jax.tree.map(add, current, self.increment)
 
 
 @dataclass
@@ -182,11 +186,11 @@ class LinearSchedule[Value](Schedule[Array, Value]):
         ```python
         # Temperature ramp from 300K to 500K over 10000 steps
         schedule = LinearSchedule(
-            start=jnp.array(300.0),
-            end=jnp.array(500.0),
+            start=300.0 * u.K,
+            end=500.0 * u.K,
             total_steps=jnp.array(10000)
         )
-        temp = schedule(jnp.array(5000), current)  # Returns 400.0
+        temp = schedule(jnp.array(5000), current)  # Returns 400 K
 
         # Can also interpolate PyTrees
         schedule = LinearSchedule(
@@ -204,7 +208,11 @@ class LinearSchedule[Value](Schedule[Array, Value]):
     def __call__(self, input: Array, current: Value) -> Value:
         del current  # Unused - linear schedule ignores current value
         t = jnp.clip(input / self.total_steps, 0.0, 1.0)
-        return jax.tree.map(lambda s, e: s + (e - s) * t, self.start, self.end)
+
+        def interpolate(s: Array, e: Array) -> Array:
+            return s + (e - s) * t
+
+        return jax.tree.map(interpolate, self.start, self.end)
 
 
 @dataclass
@@ -227,12 +235,12 @@ class ExponentialSchedule[Value](Schedule[Array, Value]):
 
     Example:
         ```python
-        # Exponential cooling with 0.1% decay per step, minimum 100K
+        # Exponential cooling with 0.1% decay per step, minimum 100 K
         schedule = ExponentialSchedule(
             rate=jnp.array(0.999),
-            bounds=(jnp.array(100.0), None)
+            bounds=(100.0 * u.K, None)
         )
-        new_temp = schedule(step, current_temp)  # Decays toward 100K
+        new_temp = schedule(step, current_temp)  # Decays toward 100 K
         ```
     """
 
@@ -241,7 +249,11 @@ class ExponentialSchedule[Value](Schedule[Array, Value]):
 
     def __call__(self, input: Array, current: Value) -> Value:
         del input  # Unused - exponential schedule only uses current
-        new = jax.tree.map(lambda c: c * self.rate, current)
+
+        def scale(c: Array) -> Array:
+            return c * self.rate
+
+        new = jax.tree.map(scale, current)
         min_val, max_val = self.bounds
         if min_val is not None:
             new = jax.tree.map(jnp.maximum, new, min_val)
@@ -255,10 +267,7 @@ class StepFunctionSchedule[Value](Schedule[Array, Value]):
     """Step function schedule with discrete value changes.
 
     Returns the value corresponding to the largest step threshold not exceeding
-    the current input.
-
-    Supports PyTree values - the `values` attribute should be a list/tuple of
-    PyTrees with matching structure.
+    the current input. Values may be PyTrees with matching structure.
 
     Type Parameters:
         Value: Type of value being scheduled (Array or PyTree of Arrays)
@@ -269,28 +278,10 @@ class StepFunctionSchedule[Value](Schedule[Array, Value]):
 
     Example:
         ```python
-        # Change temperature at specific steps
-        schedule = StepFunctionSchedule(
-            steps=jnp.array([0, 1000, 5000, 10000]),
-            values=(
-                jnp.array(300.0),
-                jnp.array(350.0),
-                jnp.array(400.0),
-                jnp.array(300.0),
-            )
-        )
-        # step 0-999: 300.0
-        # step 1000-4999: 350.0
-        # step 5000-9999: 400.0
-        # step 10000+: 300.0
-
-        # Can also use PyTree values
+        # 300 K for steps 0-999, 350 K from step 1000 on.
         schedule = StepFunctionSchedule(
             steps=jnp.array([0, 1000]),
-            values=(
-                {"temp": jnp.array(300.0), "pressure": jnp.array(1.0)},
-                {"temp": jnp.array(400.0), "pressure": jnp.array(2.0)},
-            )
+            values=(300.0 * u.K, 350.0 * u.K),
         )
         ```
     """
@@ -329,11 +320,11 @@ class CosineAnnealingSchedule[Value](Schedule[Array, Value]):
         ```python
         # Cosine annealing from 500K to 300K over 10000 steps
         schedule = CosineAnnealingSchedule(
-            min_value=jnp.array(300.0),
-            max_value=jnp.array(500.0),
+            min_value=300.0 * u.K,
+            max_value=500.0 * u.K,
             total_steps=jnp.array(10000)
         )
-        temp = schedule(jnp.array(5000), current)  # Returns 400.0 (midpoint)
+        temp = schedule(jnp.array(5000), current)  # Returns 400 K (midpoint)
         ```
     """
 
@@ -345,11 +336,11 @@ class CosineAnnealingSchedule[Value](Schedule[Array, Value]):
         del current  # Unused - cosine schedule ignores current value
         t = jnp.clip(input / self.total_steps, 0.0, 1.0)
         cos_factor = 0.5 * (1 + jnp.cos(jnp.pi * t))
-        return jax.tree.map(
-            lambda min_v, max_v: min_v + (max_v - min_v) * cos_factor,
-            self.min_value,
-            self.max_value,
-        )
+
+        def anneal(min_v: Array, max_v: Array) -> Array:
+            return min_v + (max_v - min_v) * cos_factor
+
+        return jax.tree.map(anneal, self.min_value, self.max_value)
 
 
 @dataclass
@@ -394,11 +385,11 @@ class ComposedSchedule[Value](Schedule[Array, Value]):
     def __call__(self, input: Array, current: Value) -> Value:
         first_result = self.first(input, current)
         second_result = self.second(input - self.transition_input, current)
-        return jax.tree.map(
-            lambda f, s: jnp.where(input < self.transition_input, f, s),
-            first_result,
-            second_result,
-        )
+
+        def select(f: Array, s: Array) -> Array:
+            return jnp.where(input < self.transition_input, f, s)
+
+        return jax.tree.map(select, first_result, second_result)
 
 
 @dataclass
@@ -424,8 +415,8 @@ class PropertyScheduler[State, Input, Value](Scheduler[State, Input]):
         temp_scheduler = PropertyScheduler(
             lens=lens(lambda s: s.temperature),
             schedule=LinearSchedule(
-                start=jnp.array(500.0),
-                end=jnp.array(300.0),
+                start=500.0 * u.K,
+                end=300.0 * u.K,
                 total_steps=jnp.array(10000)
             )
         )

@@ -34,21 +34,21 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index, Table, WithIndices
+from kups.core.geometry import Geometry, PositionsAndSystemIndex
 from kups.core.lens import Lens, View, bind, lens
 from kups.core.neighborlist import Edges, NeighborList, NeighborListPoints
 from kups.core.patch import IdPatch, Patch, Probe, WithPatch
-from kups.core.potential import Energy
 from kups.core.typing import (
     HasCell,
     HasPositionsAndSystemIndex,
     ParticleId,
     SystemId,
 )
-from kups.core.utils.jax import dataclass, field, jit, tree_map
+from kups.core.utils.jax import astype_floating, dataclass, field, jit, tree_map
 from kups.potential.common.energy import InputConstructor
-from kups.potential.common.geometry import Geometry, PositionsAndSystemIndex
 from kups.potential.common.pair import PairBatch, PairEnergy, PairTerm
 
 Params = TypeVar("Params", covariant=True)
@@ -97,7 +97,7 @@ class HyperGraph(PointCloud[Part, Sys], Generic[Part, Sys, Degree]):
         return self.edges.shifts
 
     @property
-    def edge_shifts(self) -> Array:
+    def edge_shifts(self) -> units.Length:
         return self.edges.difference_vectors(self.particles, self.systems)
 
     @property
@@ -249,24 +249,35 @@ def graph_pair_energies[Params, Part: HasPositionsAndSystemIndex, Feat](
     graph: HyperGraph[Part, HasCell[AnyPeriodicity], Literal[2]],
     inclusion: Array,
     exclusion: Array,
-) -> Array:
-    """Evaluate pair terms on compacted edges with their remaining group masks."""
+) -> units.Energy:
+    """Evaluate pair terms on compacted edges with their remaining group masks.
+
+    Pairs are evaluated in the dtype of the positions.
+    """
     particles = graph.particles[graph.edges.indices]
     system = particles.system[:, 0]
     valid = (
         graph.edges.indices.indices_in(graph.particles.keys) < graph.particles.size
     ).all(-1)
     valid &= system.valid_mask & jnp.equal(*Index.match(system, particles.system[:, 1]))
-    rij = jnp.where(valid[:, None], graph.edge_shifts[:, 0], 0.0)
+    shifts = graph.edge_shifts[:, 0]
+    rij = units.where(valid[:, None], shifts, units.zeros_like(shifts))
     # Combining periodic geometry with pair algebra can crash the CUDA MLIR
     # fusion compiler in CSE. Preserve this boundary without changing autodiff.
     rij, r2 = jax.lax.optimization_barrier((rij, (rij**2).sum(-1)))
     pairs = PairBatch(rij, r2, system, valid, inclusion, exclusion)
     features = graph.particles.map_data(pair.features)[graph.edges.indices]
+
+    def first(x: Array) -> Array:
+        return x[:, 0]
+
+    def second(x: Array) -> Array:
+        return x[:, 1]
+
     return pair.evaluate(
-        parameters,
-        tree_map(lambda x: x[:, 0], features),
-        tree_map(lambda x: x[:, 1], features),
+        astype_floating(parameters, graph.particles.data.positions.dtype),
+        tree_map(first, features),
+        tree_map(second, features),
         pairs,
     )
 
@@ -284,6 +295,9 @@ class GraphPairEnergy[
     contribute half their energy to each system's total. ``fuse_pair_potentials``
     can collect the same term to share geometry and neighbor traversal with
     other pair terms.
+
+    Attributes:
+        pair: Pair term evaluated on each directed edge.
     """
 
     pair: PairEnergy[Params, Part, Feat] = field(static=True)
@@ -292,7 +306,7 @@ class GraphPairEnergy[
     def edge_energies(
         self,
         inp: GraphPotentialInput[Params, Part, HasCell[AnyPeriodicity], Literal[2]],
-    ) -> Array:
+    ) -> units.Energy:
         """Evaluate the pair term on each directed edge, ignoring padded edges."""
         keep = jnp.ones(len(inp.graph.edges), dtype=bool)
         return graph_pair_energies(self.pair, inp.parameters, inp.graph, keep, keep)
@@ -300,7 +314,7 @@ class GraphPairEnergy[
     def __call__[State](
         self,
         inp: GraphPotentialInput[Params, Part, HasCell[AnyPeriodicity], Literal[2]],
-    ) -> WithPatch[Table[SystemId, Energy], IdPatch[State]]:
+    ) -> WithPatch[Table[SystemId, units.Energy], IdPatch[State]]:
         system = inp.graph.edge_batch_mask.update_labels(inp.graph.systems.keys).to_cls(
             inp.graph.systems.cls
         )
@@ -332,9 +346,9 @@ POINTCLOUD_GEOMETRY = lens(_pointcloud_geometry)
 """Geometry adapter shared by graph, fused, and reciprocal-space inputs."""
 
 
-GRAPH_GEOMETRY: Lens[IsGraphInput, Geometry] = lens(lambda inp: inp.graph).nest(
-    POINTCLOUD_GEOMETRY
-)
+GRAPH_GEOMETRY: Lens[IsGraphInput, Geometry] = lens(
+    lambda inp: inp.graph, cls=IsGraphInput
+).nest(POINTCLOUD_GEOMETRY)
 """Adapter from a graph-bearing potential input to ``Geometry``."""
 
 
@@ -353,6 +367,10 @@ class GraphInputConstructor[
     parameters from the current state. Without a probe, apply the patch to
     the full state before reading parameters and constructing the graph.
     ``old_input`` selects the current state in either case.
+
+    Attributes:
+        graph_constructor: Builds the full or affected graph from state and patch.
+        parameter_view: View of the potential parameters.
     """
 
     graph_constructor: GraphConstructor[State, Ptch, P, S, Degree] = field(static=True)

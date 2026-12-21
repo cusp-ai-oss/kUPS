@@ -24,6 +24,7 @@ from jax import Array
 
 from kups.core.data.index import Index, SupportsSorting
 from kups.core.data.table import Table
+from kups.core.lens import lens
 from kups.core.typing import PyTree
 from kups.core.utils.jax import (
     PyTreeDef,
@@ -32,12 +33,14 @@ from kups.core.utils.jax import (
     tree_copy,
     tree_structure,
 )
-from kups.relaxation.optimizer import Optimizer
-from kups.relaxation.transforms._segmented_tree import (
-    _layout_and_leaves,
+from kups.core.utils.segmented_tree import (
+    layout_and_leaves,
+    single_segment_prefix,
     tree_scale_per_row,
     tree_vdot,
+    tree_where_per_row,
 )
+from kups.relaxation.optimizer import ResetLayout, Resettable
 
 
 @dataclass
@@ -50,7 +53,11 @@ class ScaleByAseLbfgsState[Params]:
     ``Table`` validation. ``treedef`` reconstructs the parameter pytree on exit.
 
     Attributes:
-        count: Total update steps taken so far (scalar int32).
+        count: Total update steps taken so far (scalar int32); selects the ring
+            slot written on each update.
+        steps: Per-system number of updates since ``init`` or the last reset,
+            ``Table[K, Array]`` of shape ``(n_systems,)``. A system's first
+            update (``steps == 0``) stores an inert ``(0, 0)`` pair with ``ρ = 0``.
         params: Last seen parameter leaves (flat list of arrays).
         updates: Last seen gradient/update leaves (flat list of arrays).
         diff_params_memory: Per leaf, stacked past parameter differences of
@@ -67,6 +74,7 @@ class ScaleByAseLbfgsState[Params]:
     """
 
     count: Array
+    steps: Table[SupportsSorting, Array]
     params: list[Array]
     updates: list[Array]
     diff_params_memory: list[Array]
@@ -76,8 +84,79 @@ class ScaleByAseLbfgsState[Params]:
     treedef: PyTreeDef[Params] = field(static=True)
 
 
+@dataclass(kw_only=True)
+class LbfgsReset[PerSystem, PerLeaf]:
+    """Resettable L-BFGS fields, carrying either values or their index prefix.
+
+    ``PerSystem`` is a table or system index; ``PerLeaf`` is a list of arrays or
+    matching indices. History indices broadcast over the leading memory axis.
+    The shared ring cursor ``count`` is deliberately excluded.
+
+    Attributes:
+        steps: Per-system step counter.
+        weights_memory: Per-system per-slot ``ρᵢ`` weights.
+        params: Last seen parameter leaves.
+        updates: Last seen gradient/update leaves.
+        diff_params_memory: Per leaf, stacked past parameter differences.
+        diff_updates_memory: Per leaf, stacked past update differences.
+    """
+
+    steps: PerSystem
+    weights_memory: PerSystem
+    params: PerLeaf
+    updates: PerLeaf
+    diff_params_memory: PerLeaf
+    diff_updates_memory: PerLeaf
+
+
+type LbfgsResetData = LbfgsReset[Table[SupportsSorting, Array], list[Array]]
+type LbfgsResetIndices = LbfgsReset[
+    Index[SupportsSorting], list[Index[SupportsSorting]]
+]
+
+
+def lbfgs_reset_layout[Params]() -> ResetLayout[
+    ScaleByAseLbfgsState[Params], LbfgsResetData, LbfgsResetIndices
+]:
+    """Reset layout for L-BFGS: a system's step counter and history.
+
+    Resets ``steps``, the last parameters and updates, the ``(s, y)`` memory and
+    the ``ρ`` weights. The ring cursor ``count`` is shared by all systems and
+    kept, so a reset system resumes at the batch's current ring slot rather than
+    where a fresh run starts. Its trajectory still matches a fresh run: blanked
+    slots hold zero pairs with zero weight, which add nothing to the two-loop
+    recursion; its first update (``steps == 0``) stores another such pair; and
+    its later pairs keep their relative order.
+    """
+    fields = lens(
+        lambda s: LbfgsReset(
+            steps=s.steps,
+            weights_memory=s.weights_memory,
+            params=s.params,
+            updates=s.updates,
+            diff_params_memory=s.diff_params_memory,
+            diff_updates_memory=s.diff_updates_memory,
+        ),
+        cls=ScaleByAseLbfgsState[Params],
+    )
+
+    def indices(s: ScaleByAseLbfgsState[Params]) -> LbfgsResetIndices:
+        idx, _ = layout_and_leaves(s.index_prefix, s.treedef.unflatten(s.params))
+        history_idx = [i[None] for i in idx]  # Broadcast over the history axis.
+        return LbfgsReset(
+            steps=s.steps.index,
+            weights_memory=s.weights_memory.index,
+            params=idx,
+            updates=idx,
+            diff_params_memory=history_idx,
+            diff_updates_memory=history_idx,
+        )
+
+    return ResetLayout(fields=fields, system_index=indices)
+
+
 @dataclass
-class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
+class ScaleByAseLbfgs[Params](Resettable[Params, ScaleByAseLbfgsState[Params]]):
     """L-BFGS preconditioner with per-system block-diagonal Hessian.
 
     With a trivial ``index_prefix`` (one system) this reduces to the same
@@ -111,10 +190,10 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
         self, parameters: Params, index_prefix: PyTree | None = None
     ) -> ScaleByAseLbfgsState[Params]:
         if index_prefix is None:
-            index_prefix = jax.tree.map(lambda x: Index.new((0,) * len(x)), parameters)
+            index_prefix = single_segment_prefix(parameters)
         # Flatten params to raw leaves with an Index aligned to each (DFS order),
         # matching ``jax.tree.leaves`` so ``update`` can flatten the same way.
-        index_leaves, (param_leaves,) = _layout_and_leaves(index_prefix, parameters)
+        index_leaves, (param_leaves,) = layout_and_leaves(index_prefix, parameters)
         keys = index_leaves[0].keys
         n_systems = len(keys)
 
@@ -125,6 +204,7 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
         ]
         return ScaleByAseLbfgsState(
             count=jnp.asarray(0, dtype=jnp.int32),
+            steps=Table(keys, jnp.zeros((n_systems,), dtype=jnp.int32)),
             params=zeros,
             updates=[jnp.zeros_like(x) for x in param_leaves],
             diff_params_memory=stacked,
@@ -152,7 +232,7 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
 
         # Flatten on entry; raw leaves carry no ``Table`` validation. Expanding the
         # stored prefix yields one Index per leaf, aligned with the flattened params.
-        idx, (param_leaves, update_leaves) = _layout_and_leaves(
+        idx, (param_leaves, update_leaves) = layout_and_leaves(
             state.index_prefix, params, updates
         )
 
@@ -162,7 +242,9 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
         sy = tree_vdot(diff_updates, diff_params, idx).data  # (s·y) per system
         weight = jnp.where(sy == 0.0, 0.0, 1.0 / sy)
 
-        is_first = state.count == 0
+        # Per system: is this the first update since (re)initialisation?
+        is_first = state.steps.data == 0
+        first = Table(keys, is_first)
 
         # Per-system initial inverse-Hessian scale γ.
         if self.adaptive_scale:
@@ -175,9 +257,10 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
             )
         gamma = Table(keys, gamma_data)
 
-        # Differences are undefined at the very first iteration; stay zero.
-        diff_params = [jnp.where(is_first, jnp.zeros_like(x), x) for x in diff_params]
-        diff_updates = [jnp.where(is_first, jnp.zeros_like(x), x) for x in diff_updates]
+        # Differences are undefined at a system's first iteration; stay zero.
+        zeros = [jnp.zeros_like(x) for x in diff_params]
+        diff_params = tree_where_per_row(first, zeros, diff_params, idx)
+        diff_updates = tree_where_per_row(first, zeros, diff_updates, idx)
         weight = jnp.where(is_first, jnp.zeros_like(weight), weight)
 
         diff_params_memory = [
@@ -204,6 +287,7 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
         precond = state.treedef.unflatten(precond_leaves)
         return precond, ScaleByAseLbfgsState(
             count=state.count + 1,
+            steps=state.steps.set_data(state.steps.data + 1),
             params=param_leaves,
             updates=update_leaves,
             diff_params_memory=diff_params_memory,
@@ -212,6 +296,14 @@ class ScaleByAseLbfgs[Params](Optimizer[Params, ScaleByAseLbfgsState[Params]]):
             index_prefix=state.index_prefix,
             treedef=state.treedef,
         )
+
+    @property
+    @override
+    def reset_layout(
+        self,
+    ) -> ResetLayout[ScaleByAseLbfgsState[Params], LbfgsResetData, LbfgsResetIndices]:
+        """Per-system step counter and history; the shared ring position is kept."""
+        return lbfgs_reset_layout()
 
 
 def _precondition_by_lbfgs_segmented(

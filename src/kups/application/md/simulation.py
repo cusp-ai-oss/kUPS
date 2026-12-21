@@ -1,6 +1,8 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""Molecular dynamics runs: the recovering step and the warmup and production loop."""
+
 import logging
 from typing import Any, Protocol
 
@@ -18,6 +20,7 @@ from kups.application.utils.propagate import (
     run_simulation_cycles,
     run_warmup_cycles,
 )
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell
 from kups.core.data import Table
 from kups.core.lens import Lens, lens
@@ -49,12 +52,12 @@ class IsMdGradients(Protocol):
     """Protocol for MD gradient outputs.
 
     Attributes:
-        positions: Position gradients as Table[ParticleId, Array].
+        positions: Position gradients ``dE/dr``.
         cell: Cell gradients as Table[SystemId, Cell].
     """
 
     @property
-    def positions(self) -> Table[ParticleId, Array]: ...
+    def positions(self) -> Table[ParticleId, units.Force]: ...
     @property
     def cell(self) -> Table[SystemId, Cell[AnyPeriodicity]]: ...
 
@@ -74,7 +77,7 @@ class IsMdState(IsState[MDParticles, MDSystems], Protocol):
 
 def potential_map[State: IsMdState, Grad: IsMdGradients](
     input: LinearMappedPotentialInput[State, Grad, EmptyType],
-) -> PotentialOut[tuple[Array, Cell[AnyPeriodicity]], EmptyType]:
+) -> PotentialOut[tuple[units.Force, Cell[AnyPeriodicity]], EmptyType]:
     """Map the full potential output to the specific gradients needed for MD."""
     return PotentialOut(
         input.potential_out.total_energies,
@@ -90,8 +93,11 @@ def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
     state_lens: Lens[State, State],
     integrator: Integrator,
     potential: Potential[State, Grad, EmptyType, Any],
-) -> Propagator[State]:
-    """Build a single MD propagator step with error recovery and step counting.
+) -> tuple[Propagator[State], Propagator[State]]:
+    """Build the MD force evaluation and one MD step with step counting.
+
+    States start without forces, so evaluate them once before the first step.
+    A failed evaluation or step leaves the state as it was.
 
     Args:
         state_lens: Lens focusing on the MD sub-state within the full state.
@@ -99,7 +105,8 @@ def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
         potential: Potential energy function providing forces and gradients.
 
     Returns:
-        Propagator that advances the state by one MD step.
+        The force evaluation, and the propagator that advances the state by one
+        MD step.
     """
     mapped_potential = LinearMappedPotential(potential, potential_map)
     derivative_computation = PotentialAsPropagator(
@@ -116,7 +123,8 @@ def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
                 )
             ),
             lambda x: PotentialOut(
-                x.systems.index,  # type: ignore
+                # pyrefly: ignore[bad-argument-type]
+                x.systems.index,
                 (x.particles.data.system, x.systems.index),
                 EMPTY,
             ),
@@ -126,10 +134,12 @@ def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
         state_lens, derivative_computation, integrator
     )
     step_count_propagator = step_counter_propagator(state_lens.focus(lambda x: x.step))
-    propagator = ResetOnErrorPropagator(
-        SequentialPropagator((md_propagator, step_count_propagator))
+    return (
+        ResetOnErrorPropagator(derivative_computation),
+        ResetOnErrorPropagator(
+            SequentialPropagator((md_propagator, step_count_propagator))
+        ),
     )
-    return propagator
 
 
 def run_md[State: IsMdState](
@@ -139,8 +149,8 @@ def run_md[State: IsMdState](
 
     Args:
         key: JAX PRNG key.
-        propagator: MD propagator produced by `make_md_propagator`.
-        state: Initial simulation state.
+        propagator: MD step produced by `make_md_propagator`.
+        state: Initial simulation state, with its forces evaluated.
         config: Run configuration (steps, output file, seed).
 
     Returns:
@@ -161,5 +171,4 @@ def run_md[State: IsMdState](
         TqdmLogger(num_cycles),
         HDF5StorageWriter(config.out_file, MDLoggedData(), state, num_cycles),
     )
-    state = run_simulation_cycles(next(chain), cycle_fn, state, num_cycles, logger)
-    return state
+    return run_simulation_cycles(next(chain), cycle_fn, state, num_cycles, logger)

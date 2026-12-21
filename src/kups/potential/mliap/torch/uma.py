@@ -36,6 +36,8 @@ from typing import Any, Literal, override
 
 import torch  # pyright: ignore[reportMissingImports]
 
+from kups.core import units
+from kups.core.units import catalog as u
 from kups.potential.mliap.torch.interface import (
     TorchMliap,
     lattice_gradient_from_virial,
@@ -75,7 +77,7 @@ class UMAModule(torch.nn.Module):
 
     def __init__(
         self,
-        predict_unit: Any,
+        predict_unit: Any,  # noqa: ANN401
         task_name: UMATaskName | str = "omat",
         compute_cell_gradients: bool = False,
     ) -> None:
@@ -95,7 +97,8 @@ class UMAModule(torch.nn.Module):
         self.compute_cell_gradients = compute_cell_gradients
 
     @override
-    def forward(self, input: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:  # type: ignore
+    # pyrefly: ignore[bad-override]  # nn.Module is untyped without the optional torch
+    def forward(self, input: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Run UMA on a universal ``AtomGraphInput`` and return gradients.
 
         Args:
@@ -109,26 +112,15 @@ class UMAModule(torch.nn.Module):
             AtomicData,
         )
 
-        # Keep AtomicData inputs at the device JAX/DLPack handed us. We must
-        # NOT pre-move them to ``predict_unit.device``: the first call into
-        # ``predict_unit.predict`` triggers ``_lazy_init`` which calls
-        # ``prepare_for_inference(data, ...)`` while the underlying model is
-        # still on cpu (``move_to_device`` runs after ``prepare_for_inference``
-        # inside ``_lazy_init``). Pre-moving data to cuda makes UMA's MOLE
-        # merge embed cuda indices into cpu weights and crash. The
-        # predict-unit itself does ``data.to(self.device).clone()`` internally,
-        # so any device-transition cost is paid there.
-        #
-        # We DO cast every float input to the predict-unit's inference dtype
-        # (typically float32) before constructing AtomicData. Otherwise turbo
-        # mode's MOLE merge — which runs inside ``_lazy_init.prepare_for_inference``,
-        # *before* predict_unit's own dtype cast — pairs float64 data with
-        # float32 model weights inside an einsum.
+        # Leave inputs on the device JAX handed us; the first-call branch below
+        # covers the lazy-init device issue. Cast floats to the inference dtype
+        # now, because turbo's MOLE merge runs before UMA's own dtype cast and
+        # fails on float64 data with float32 weights.
         inf_dtype = self.predict_unit.inference_settings.base_precision_dtype
         pos = input["pos"].to(dtype=inf_dtype)
         species = input["atomic_numbers"].to(dtype=torch.int64)
         cell = input["cell"].to(dtype=inf_dtype)
-        batch = input["batch"].to(dtype=torch.int64).clone()
+        batch = input["batch"].to(dtype=torch.int64)
         edge_index = input["edge_index"].to(dtype=torch.int64)
         cell_offsets = -input["cell_offsets"].to(dtype=inf_dtype)
         pbc = input["pbc"]
@@ -138,16 +130,10 @@ class UMAModule(torch.nn.Module):
         n_atoms = pos.shape[0]
         n_sys = cell.shape[0]
 
-        # ``TorchModuleWrapper._get_output_info`` calls us once with all-zero
-        # mock tensors to infer output shapes. UMA's turbo path merges its
-        # MOLE experts on the *first* real ``predict()`` call (in
-        # ``_lazy_init``) and then asserts every subsequent call has the same
-        # composition. If we let the mock call through, the merge bakes in a
-        # "100% H" composition that conflicts with the real structure. Detect
-        # the mock by ``atomic_numbers.sum() == 0`` and return dummies of the
-        # right shape/dtype without invoking ``predict_unit`` — that way the
-        # first real call is what triggers ``_lazy_init`` with the real
-        # composition.
+        # ``TorchModuleWrapper._get_output_info`` probes with all-zero species.
+        # Turbo mode merges MOLE experts for the composition of the first real
+        # ``predict()`` call, so answer the probe with zeros of the right shape
+        # instead of letting it fix an all-hydrogen composition.
         if int(species.abs().sum().item()) == 0:
             out_dtype = self.predict_unit.inference_settings.base_precision_dtype
             dev = pos.device
@@ -163,28 +149,10 @@ class UMAModule(torch.nn.Module):
                 )
             return result
 
-        # kUPS's neighbor list is a fixed-size buffer; ``indices_in`` maps
-        # unused slots to the OOB sentinel ``len(keys) == n_atoms``. Drop
-        # those padded edges before handing the graph to UMA — otherwise the
-        # species/position gather hits true out-of-bounds indices and CUDA
-        # asserts.
-        valid_edge = (edge_index < n_atoms).all(dim=0)
-        edge_index = edge_index[:, valid_edge]
-        cell_offsets = cell_offsets[valid_edge]
-
-        # Pin the last atom to the last system so ``batch.max() + 1 == n_sys``
-        # (validates AtomicData). For ``sorted_by_system`` real input this is
-        # a no-op (the last atom is already in the last system).
-        batch[-1] = n_sys - 1
-
-        # First-real-call path: ``predict_unit._lazy_init`` runs
-        # ``prepare_for_inference`` *before* moving the model to its target
-        # device (``self.predict_unit.device``). If we pass cuda tensors at
-        # that point, MOLE merge tries to gather cuda indices through cpu
-        # weights and crashes. Move data to cpu only for this one call —
-        # ``predict_unit.predict`` re-moves to its own device inside, so the
-        # actual model forward still runs on cuda. From the second call
-        # onward, data can stay on whatever device JAX handed us.
+        # ``_lazy_init`` prepares the model on cpu before moving it to its
+        # device, so the first call needs cpu data or the MOLE merge mixes cuda
+        # indices with cpu weights. ``predict`` moves data back for the forward.
+        # The flag name is fairchem's spelling.
         if not getattr(self.predict_unit, "lazy_model_intialized", True):
             pos = pos.cpu()
             species = species.cpu()
@@ -257,7 +225,7 @@ def load_uma(
     device: Literal["cpu", "cuda"] = "cuda",
     task_name: UMATaskName | str = "omat",
     compute_cell_gradients: bool = False,
-    cutoff: float = 6.0,
+    cutoff: units.Length | None = None,
     inference_settings: UMAInferenceSettings = "default",
 ) -> TorchMliap:
     """Load a Meta FAIR Chemistry UMA checkpoint into a ``TorchMliap``.
@@ -270,7 +238,7 @@ def load_uma(
             ``"odac"`` (MOFs / DAC), ``"omc"`` (molecular crystals).
         compute_cell_gradients: Whether to also return cell gradients
             (stress). See ``UMAModule`` for convention caveats.
-        cutoff: Cutoff radius [Å]. UMA-s-1.2 defaults to 6.0.
+        cutoff: Cutoff radius. ``None`` uses 6 Å, UMA-s-1.2's radius.
         inference_settings: ``"default"`` or ``"turbo"`` (resolved by
             fairchem's ``guess_inference_settings``), or ``"turbo_f64"`` for
             a compiled, MOLE-merged float64 preset.
@@ -292,7 +260,7 @@ def load_uma(
         raise FileNotFoundError(f"UMA model not found: {model_path}")
 
     try:
-        from dataclasses import replace
+        from dataclasses import replace  # noqa: TID251
 
         from fairchem.core.units.mlip_unit import (  # pyright: ignore[reportMissingImports]
             load_predict_unit,
@@ -307,13 +275,9 @@ def load_uma(
             "Install with `uv sync --extra uma`."
         ) from exc
 
-    # Resolve the named settings to a concrete ``InferenceSettings`` and
-    # force external graph generation: kUPS already maintains the radius
-    # graph (with the exact same cutoff we pass to UMA), so there's no
-    # reason to recompute it inside the model. UMA's internal
-    # ``radius_graph_pbc_v2`` also has compile/SymInt issues that go away
-    # entirely when ``otf_graph=False``.
-    # Custom presets beyond fairchem's named "default"/"turbo"; extend to add more.
+    # kUPS supplies the radius graph with the same cutoff, so force external
+    # graph generation; this also avoids compile issues in UMA's own graph code.
+    # ``turbo_f64`` is a custom preset beyond fairchem's named ones.
     custom_settings = {
         "turbo_f64": InferenceSettings(
             base_precision_dtype=torch.float64,
@@ -341,6 +305,10 @@ def load_uma(
         task_name=task_name,
         compute_cell_gradients=compute_cell_gradients,
     )
+    if cutoff is None:
+        cutoff = 6.0 * u.angstrom
     return TorchMliap.from_module(
-        module, cutoff=cutoff, compute_cell_gradients=compute_cell_gradients
+        module,
+        cutoff=cutoff,
+        compute_cell_gradients=compute_cell_gradients,
     )

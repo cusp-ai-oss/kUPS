@@ -1,6 +1,8 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""Dataclasses whose leaves share a leading batch dimension, with ``.at`` slicing."""
+
 from typing import Any, Self
 
 import jax
@@ -71,10 +73,10 @@ class Sliceable(Batched):
     via ``self[index]``.
     """
 
-    def at[S](self: S, index: Any, **kwargs: Any) -> BoundLens[S, S]:
+    def at[S](self: S, index: Any, **kwargs: Any) -> BoundLens[S, S]:  # noqa: ANN401
         """Return a bound lens focused on ``index``."""
         return bind(self).at(index, **kwargs)
 
-    def __getitem__(self, index: Any) -> Self:
+    def __getitem__(self, index: Any) -> Self:  # noqa: ANN401
         """Gather entries at ``index``."""
         return self.at(index).get()

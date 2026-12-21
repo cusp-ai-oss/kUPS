@@ -34,8 +34,8 @@ from kups.md.integrators import (
     IsMDSystemNPT,
     IsMDSystemNPTBase,
     IsVerletParams,
+    MDParticleData,
     WrapFlow,
-    _MDParticleData,
     euclidean_flow,
     make_baoab_langevin_step,
     make_baoab_npt_langevin_step,
@@ -83,7 +83,7 @@ def require_baoab_npt_langevin_state(
 
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsMDSystem[IsVerletParams]]],
+    state: Lens[State, IsState[MDParticleData, IsMDSystem[IsVerletParams]]],
     derivative_computation: Propagator[State],
     integrator: Literal["verlet"],
     *,
@@ -91,7 +91,7 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsMDSystem[IsBAOABLangevinParams]]],
+    state: Lens[State, IsState[MDParticleData, IsMDSystem[IsBAOABLangevinParams]]],
     derivative_computation: Propagator[State],
     integrator: Literal["baoab_langevin"],
     *,
@@ -99,7 +99,7 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsMDSystem[IsCSVRParams]]],
+    state: Lens[State, IsState[MDParticleData, IsMDSystem[IsCSVRParams]]],
     derivative_computation: Propagator[State],
     integrator: Literal["csvr"],
     *,
@@ -107,15 +107,15 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsMDSystemNPT]],
+    state: Lens[State, IsState[MDParticleData, IsMDSystemNPT]],
     derivative_computation: Propagator[State],
-    integrator: Literal["csvr_npt"],
+    integrator: Literal["csvr_npt", "csvr_npt_euler"],
     *,
     parameters: None = None,
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsBAOABNPTLangevinSystem]],
+    state: Lens[State, IsState[MDParticleData, IsBAOABNPTLangevinSystem]],
     derivative_computation: Propagator[State],
     integrator: Literal["baoab_npt_langevin"],
     *,
@@ -123,7 +123,7 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, HasCell[Periodic3D]]],
+    state: Lens[State, IsState[MDParticleData, HasCell[Periodic3D]]],
     derivative_computation: Propagator[State],
     integrator: Literal["verlet"],
     *,
@@ -131,7 +131,7 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, HasCell[Periodic3D]]],
+    state: Lens[State, IsState[MDParticleData, HasCell[Periodic3D]]],
     derivative_computation: Propagator[State],
     integrator: Literal["baoab_langevin"],
     *,
@@ -139,7 +139,7 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, HasCell[Periodic3D]]],
+    state: Lens[State, IsState[MDParticleData, HasCell[Periodic3D]]],
     derivative_computation: Propagator[State],
     integrator: Literal["csvr"],
     *,
@@ -147,15 +147,15 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsMDSystemNPTBase]],
+    state: Lens[State, IsState[MDParticleData, IsMDSystemNPTBase]],
     derivative_computation: Propagator[State],
-    integrator: Literal["csvr_npt"],
+    integrator: Literal["csvr_npt", "csvr_npt_euler"],
     *,
     parameters: IsCSVRNPTParams,
 ) -> Propagator[State]: ...
 @overload
 def make_md_step_from_state[State](
-    state: Lens[State, IsState[_MDParticleData, IsBAOABNPTLangevinSystemBase]],
+    state: Lens[State, IsState[MDParticleData, IsBAOABNPTLangevinSystemBase]],
     derivative_computation: Propagator[State],
     integrator: Literal["baoab_npt_langevin"],
     *,
@@ -167,12 +167,12 @@ def make_md_step_from_state[State](
     derivative_computation: Propagator[State],
     integrator: Integrator,
     *,
-    parameters: Any = None,
+    parameters: Any = None,  # noqa: ANN401
 ) -> Propagator[State]: ...
 
 
 def make_md_step_from_state[State](
-    state: Lens[State, Any],
+    state: Lens[State, IsState[MDParticleData, HasCell[Periodic3D]]],
     derivative_computation: Propagator[State],
     integrator: Integrator,
     *,
@@ -180,31 +180,15 @@ def make_md_step_from_state[State](
 ) -> Propagator[State]:
     """Build a single MD integration step from a typed state.
 
-    Constructs the appropriate integrator propagator by extracting views for
-    particles and systems from ``state`` and wrapping them with a
-    [WrapFlow][kups.md.integrators.WrapFlow]
-    for periodic-boundary-condition-aware distance computations.
-
-    Supported integrators:
-
-    - ``"verlet"`` — [Velocity Verlet][kups.md.integrators.make_velocity_verlet_step]
-      (NVE ensemble, no thermostat). Requires ``integrator_params: IsVerletParams``.
-    - ``"baoab_langevin"`` — [BAOAB Langevin][kups.md.integrators.make_baoab_langevin_step]
-      (NVT via Langevin friction/noise). Requires
-      ``integrator_params: IsBAOABLangevinParams``.
-    - ``"csvr"`` — [CSVR][kups.md.integrators.make_csvr_step]
-      (NVT via canonical-sampling velocity rescaling, constant volume). Requires
-      ``integrator_params: IsCSVRParams``.
-    - ``"csvr_npt"`` — [CSVR-NPT][kups.md.integrators.make_csvr_npt_step]
-      (NPT via CSVR thermostat with barostat). Requires
-      ``integrator_params: IsCSVRNPTParams`` and a ``cell_gradients`` leaf on each system.
-    - ``"baoab_npt_langevin"`` — [BAOAB NPT Langevin][kups.md.integrators.make_baoab_npt_langevin_step]
-      (Gao–Fang–Wang JCP 2016 fully-flexible-cell NPT). Requires
-      ``integrator_params: IsBAOABNPTLangevinParams`` plus ``cell_momentum``
-      and ``cell_gradients`` leaves on each system, and a
-      :class:`~kups.core.cell.TriclinicFrame` cell.
-
-    The overloads narrow the required state protocol per ``integrator`` literal.
+    Positions are advanced through a periodic
+    [WrapFlow][kups.md.integrators.WrapFlow]. ``integrator`` selects
+    ``"verlet"`` (NVE), ``"baoab_langevin"`` or ``"csvr"`` (NVT),
+    ``"csvr_npt"`` or ``"baoab_npt_langevin"`` (NPT; the latter needs a
+    :class:`~kups.core.cell.TriclinicFrame` cell). The overloads give the state
+    protocol each choice requires. ``"csvr_npt_euler"`` is ``"csvr_npt"`` with the
+    Euler barostat integrator, one force evaluation per step; see
+    ``refresh_after_barostat`` of
+    [make_csvr_npt_step][kups.md.integrators.make_csvr_npt_step].
 
     Args:
         state: Lens into the sub-state with ``particles`` and ``systems``.
@@ -213,7 +197,8 @@ def make_md_step_from_state[State](
         integrator: String key selecting the integration algorithm.
         parameters: Constant integrator parameters. When given they are overlaid
             onto the systems view with a constant lens, so the state need not
-            carry ``integrator_params`` on each system.
+            carry ``integrator_params`` on each system. They are not cast; give
+            them in the float dtype of the state.
 
     Returns:
         [Propagator][kups.core.propagator.Propagator] that advances the
@@ -247,9 +232,13 @@ def make_md_step_from_state[State](
             return make_csvr_step(
                 particles_lens, systems_lens, derivative_computation, flow
             )
-        case "csvr_npt":
+        case "csvr_npt" | "csvr_npt_euler":
             return make_csvr_npt_step(
-                particles_lens, systems_lens, derivative_computation, flow
+                particles_lens,
+                systems_lens,
+                derivative_computation,
+                flow,
+                refresh_after_barostat=integrator == "csvr_npt",
             )
         case "baoab_npt_langevin":
             return make_baoab_npt_langevin_step(

@@ -4,9 +4,9 @@ icon: lucide/house
 
 # Handbook
 
-A tour of the primitives <em>k</em>UPS is built from. Each chapter covers one primitive: what it is and why it's included in the design.
+A tour of the primitives <em>k</em>UPS is built from. Each of the first ten chapters covers one primitive: what it is and why it's included in the design.
 
-This is not an API reference. Function signatures live under the API Reference tab, and CLI-ready packaged simulations under [Simulations](simulations.md). Code samples assume familiarity with [JAX pytrees](https://docs.jax.dev/en/latest/pytrees.html) and [`jax.jit`](https://docs.jax.dev/en/latest/_autosummary/jax.jit.html), and use the conventions in [Units](units.md).
+This is not an API reference. Function signatures live under the API Reference tab, and CLI-ready packaged simulations under [Simulations](simulations.md). Code samples assume familiarity with [JAX pytrees](https://docs.jax.dev/en/latest/pytrees.html) and [`jax.jit`](https://docs.jax.dev/en/latest/_autosummary/jax.jit.html), and use the unit conventions in [Physical Units](notebooks/units.md).
 
 <em>k</em>UPS is a toolkit for batched, differentiable molecular simulations on GPU. One composable interface covers molecular dynamics, Monte Carlo, geometry optimization, classical force fields, and machine-learning potentials (via [Tojax](https://github.com/cusp-ai-oss/tojax)), with thousands of independent systems running as a single vectorized computation.
 
@@ -22,7 +22,7 @@ A molecular-simulation framework has to satisfy three things at once, and the na
 
 ## Primitives
 
-The chapters are organized in five pairs. Tables and Lenses are prerequisite vocabulary for everything after; the remaining pairs are largely independent.
+The ten primitive chapters are organized in five pairs, and a closing chapter, [Physical Units](notebooks/units.md), covers the unit conventions every code sample uses. Tables and Lenses are prerequisite vocabulary for everything after; the remaining pairs are largely independent.
 
 **Data layout: batched arrays that still carry relational structure.**
 
@@ -51,6 +51,13 @@ The chapters are organized in five pairs. Tables and Lenses are prerequisite voc
 
 MD, MC, relaxation, GCMC, and ML-potential dynamics are all assembled from these ten pieces. A GCMC step, for example, runs translation, rotation, and exchange as propagators (ch. 4) that construct patches (ch. 6) scored by a cached potential (ch. 8) over a fixed-capacity buffered table (ch. 1), with per-system acceptance and step-width tuning handled by the Monte Carlo machinery (ch. 9). Same primitives, different composition.
 
+[Streaming relaxation](simulations.md#streaming-batches-as-a-library) feeds new
+structures through the runtime-assertion retry loop (ch. 3): a `RefillGate`
+assertion fails while any slot requests a refill, its fix refills the flagged
+slots on the host, and `propagate_and_fix` retries the cycle. Each slot reserves
+fixed particle rows (ch. 1), and a resettable optimizer resets only the refilled
+slots' state. Reading inputs and writing results stay with the application.
+
 ## A worked example: `md`
 
 [kups.application.simulations.md][kups.application.simulations.md] (CLI: `kups_md`) is the shortest complete simulation in the repo: about a hundred lines, with a ten-line `run`. A discriminated `potential` config selects the force field, so one state and one driver serve Lennard-Jones and every MLFF backend.
@@ -73,7 +80,9 @@ The state structurally satisfies `IsMdState` and carries no force-field field; p
 ```python
 state_lens = identity_lens(MdState)
 potential, cutoff = config.potential.build(state_lens, POSITIONS_AND_CELL)
-propagator = make_md_propagator(state_lens, config.md.integrator, potential)
+evaluate_forces, propagator = make_md_propagator(
+    state_lens, config.md.integrator, potential
+)
 ```
 
 For the LJ backend, `build` delegates to [make_lennard_jones_from_state][kups.application.potential.classical.lennard_jones.make_lennard_jones_from_state], wiring particles, systems, and the LJ parameters through the state lens and returning the cutoff used to size the neighbor list. [make_md_propagator][kups.application.md.simulation.make_md_propagator] composes a [PotentialAsPropagator][kups.core.potential.PotentialAsPropagator], the integrator's momentum and position steps, a step counter, and a [ResetOnErrorPropagator][kups.core.propagator.ResetOnErrorPropagator] inside one [SequentialPropagator][kups.core.propagator.SequentialPropagator].
@@ -92,10 +101,11 @@ neighborlist_params = UniversalNeighborlistParameters.estimate(
 **Running.** The loop lives on the host side.
 
 ```python
+state = propagate_and_fix(make_cycle_function(evaluate_forces), next(chain), state)
 state = run_md(next(chain), propagator, state, config.run)
 ```
 
-`run_md` has two phases. Warmup calls [propagate_and_fix][kups.core.propagator.propagate_and_fix] until buffer capacities stabilize. Production runs the compiled propagator with an HDF5 logger and a progress bar. Each step is one JIT call, and [buffer donation](https://docs.jax.dev/en/latest/faq.html#buffer-donation) lets JAX reuse the input state's memory for the output so the step allocates nothing new.
+The state starts without forces, so they are evaluated once before the first step. `run_md` has two phases. Warmup calls [propagate_and_fix][kups.core.propagator.propagate_and_fix] until buffer capacities stabilize. Production runs the compiled propagator with an HDF5 logger and a progress bar. Each step is one JIT call, and [buffer donation](https://docs.jax.dev/en/latest/faq.html#buffer-donation) lets JAX reuse the input state's memory for the output so the step allocates nothing new.
 
 ## Where to go next
 

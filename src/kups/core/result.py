@@ -15,7 +15,8 @@ through [RuntimeAssertion][kups.core.assertion.RuntimeAssertion].
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -39,11 +40,16 @@ class Result[State, Return]:
     A result of a computation, containing the actual result and a sequence of runtime
     assertions that will be checked after the computation is done (outside of
     JIT-compiled functions).
+
+    Attributes:
+        value: Return value of the computation.
+        assertions: Assertions to check on the host after the computation.
     """
 
     value: Return
     assertions: tuple[RuntimeAssertion[State, Any], ...] = ()
-    _all_pass: Array = field(default=None, kw_only=True)  # type: ignore
+    # pyrefly: ignore[bad-assignment]
+    _all_pass: Array = field(default=None, kw_only=True)
 
     def __iter__(self):
         yield self.value
@@ -108,9 +114,9 @@ class Result[State, Return]:
     def fix_or_raise(self, state: State) -> State:
         """Apply fixes for all failed assertions, raising for any without a fix function.
 
-        If all assertions pass, the state is returned unchanged. Otherwise each
-        failed assertion's fix function is applied in sequence. Assertions that
-        have no fix function registered will raise their configured exception.
+        If all assertions pass, the state is returned unchanged. Unfixable
+        assertions raise before any fixes run. Otherwise fixes are applied in
+        sequence; host-side effects are not rolled back if a fix raises.
 
         Args:
             state: Current simulation state to repair.
@@ -122,11 +128,16 @@ class Result[State, Return]:
             Exception: The configured exception of any failed assertion that has no fix function.
         """
         assertions = self.failed_assertions
-        if not assertions:
-            return state
-        logging.info("Fixing failed assertions.")
+        # Raise for unfixable assertions before any fix runs: fixes may have
+        # host side effects, such as a stream refill consuming input.
         for assertion in assertions:
-            logging.info("\t" + str(assertion.exception))
+            if assertion.fix_fn is None:
+                raise assertion.exception
+        for assertion in assertions:
+            # Building `exception` formats fmt_args, pulling device arrays to
+            # the host; skip that unless DEBUG is enabled.
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
+                logging.debug("Applying assertion fix: %s", assertion.exception)
             state = assertion.fix(state)
         return state
 

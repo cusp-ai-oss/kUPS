@@ -17,10 +17,16 @@ updates with constant parameters, the cache is read from a conventional
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import Lens, const_lens
 from kups.core.patch import Patch, Probe
 from kups.core.potential import (
@@ -36,11 +42,6 @@ from kups.potential.classical.cosine_angle import (
     CosineAngleParameters,
     IsBondedParticles,
     make_cosine_angle_potential,
-)
-from kups.potential.common.geometry import (
-    Geometry,
-    PositionsAndCell,
-    position_and_cell_idx_view,
 )
 from kups.potential.common.graph import GRAPH_GEOMETRY, IsGraphProbe
 
@@ -90,8 +91,8 @@ def make_cosine_angle_from_state[State](
     probe: None = None,
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -118,15 +119,15 @@ def make_cosine_angle_from_state[State, P: Patch[Any]](
         IsCosineAngleState[
             HasCache[
                 CosineAngleParameters,
-                KahanSummand[PotentialOut[PositionsAndCell, EmptyType]],
+                KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]],
             ]
         ],
     ],
     probe: Probe[State, P, IsGraphProbe[IsBondedParticles, Literal[3]]],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
 @overload
@@ -145,8 +146,8 @@ def make_cosine_angle_from_state[State](
     probe: None = None,
     *,
     parameters: CosineAngleParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -167,22 +168,22 @@ def make_cosine_angle_from_state[State, P: Patch[Any]](
     state: Lens[
         State,
         IsCachedCosineAngleGraphState[
-            KahanSummand[PotentialOut[PositionsAndCell, EmptyType]]
+            KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]]
         ],
     ],
     probe: Probe[State, P, IsGraphProbe[IsBondedParticles, Literal[3]]],
     *,
     parameters: CosineAngleParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
-def make_cosine_angle_from_state(
-    state: Any,
+def make_cosine_angle_from_state[State](
+    state: Lens[State, IsCosineAngleGraphState],
     probe: Any = None,
     *,
     parameters: CosineAngleParameters | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
 ) -> Any:
     """Create a cosine angle potential from a typed state, optionally with incremental updates.
 
@@ -208,10 +209,12 @@ def make_cosine_angle_from_state(
     if gradient is not None:
         gradient_lens = GRAPH_GEOMETRY.nest(gradient)
         patch_idx_view = position_and_cell_idx_view
+    param_state = cast(Lens[State, IsCosineAngleState[Any]], state)
+    cache_state = cast(Lens[State, IsCachedCosineAngleGraphState[Any]], state)
     if parameters is not None:
         param_view = const_lens(parameters)
     else:
-        param_view = state.focus(
+        param_view = param_state.focus(
             lambda x: (
                 x.cosine_angle_parameters.data
                 if isinstance(x.cosine_angle_parameters, HasCache)
@@ -221,10 +224,10 @@ def make_cosine_angle_from_state(
     cache_view = None
     if probe is not None:
         if parameters is None:
-            param_view = state.focus(lambda x: x.cosine_angle_parameters.data)
-            cache_view = state.focus(lambda x: x.cosine_angle_parameters.cache)
+            param_view = param_state.focus(lambda x: x.cosine_angle_parameters.data)
+            cache_view = param_state.focus(lambda x: x.cosine_angle_parameters.cache)
         else:
-            cache_view = state.focus(lambda x: x.cosine_angle_cache)
+            cache_view = cache_state.focus(lambda x: x.cosine_angle_cache)
         patch_idx_view = patch_idx_view or empty_patch_idx_view
     return make_cosine_angle_potential(
         state.focus(lambda x: x.particles),

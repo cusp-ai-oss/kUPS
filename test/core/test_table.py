@@ -3,15 +3,21 @@
 
 from __future__ import annotations
 
+from typing import Protocol, overload
+
 import jax
 import jax.numpy as jnp
 import numpy.testing as npt
 import pytest
+from jax import Array
 
+from kups.core import units
 from kups.core.data.index import Index
 from kups.core.data.table import Table
 from kups.core.typing import GroupId, Label, ParticleId, SystemId
+from kups.core.units import E_A, E_K, E_KG, E_M, E_S
 from kups.core.utils.jax import dataclass
+from test.units import A
 
 
 @dataclass
@@ -145,7 +151,7 @@ class TestKeyOrdering:
         # duplicates are still rejected, not silently merged
         with pytest.raises(ValueError, match="must be unique"):
             Table.new(("b", "a", "b"), jnp.arange(3.0))
-        # size-1 leaves still broadcast, and are not mis-permuted
+        # size-1 leaves still broadcast, and are not permuted wrongly
         bc = Table.new(("c", "a"), Pair(jnp.array([3.0, 1.0]), jnp.ones(1)))
         npt.assert_array_equal(bc.data.x, [1.0, 3.0])
         npt.assert_array_equal(bc.data.y, [1.0, 1.0])
@@ -218,6 +224,20 @@ class TestAt:
         npt.assert_array_equal(updated, [1.0, 99.0, 3.0])
 
 
+class _ScaleOp(Protocol):
+    @overload
+    def __call__(
+        self, t: Table[SystemId, Array], unit: float, /
+    ) -> Table[SystemId, Array]: ...
+    @overload
+    def __call__(
+        self,
+        t: Table[SystemId, units.Quantity[E_M, E_KG, E_S, E_A, E_K]],
+        unit: units.Unit[E_M, E_KG, E_S, E_A, E_K],
+        /,
+    ) -> Table[SystemId, units.Quantity[E_M, E_KG, E_S, E_A, E_K]]: ...
+
+
 class TestTableOperators:
     def test_table_table_ops(self):
         a = Table.arange(jnp.array([10.0, 20.0, 30.0]), label=SystemId)
@@ -240,6 +260,24 @@ class TestTableOperators:
         c = Table.arange(jnp.array([1.0, 2.0]), label=SystemId)
         with pytest.raises(AssertionError):
             a + c
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            pytest.param(lambda t, u: 0.5 * t, id="rmul"),
+            pytest.param(lambda t, u: 1.0 * u + t, id="radd"),
+            pytest.param(lambda t, u: sum([t, t], 0.0 * u), id="sum"),
+        ],
+    )
+    def test_reflected_ops_keep_dimension(self, fn: _ScaleOp):
+        """Scalars on the left reach the data, a length staying a length."""
+        data = jnp.array([10.0, 20.0, 30.0])
+        out = fn(Table.arange(data * A, label=SystemId), A)
+        assert isinstance(out, Table) and out.cls is SystemId
+        assert units.dim_of(out.data) == units.dim_of(A)
+        npt.assert_array_equal(
+            out.data.to(A), fn(Table.arange(data, label=SystemId), 1.0).data
+        )
 
 
 class TestGetitem:

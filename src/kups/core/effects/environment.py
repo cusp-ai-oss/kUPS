@@ -1,8 +1,11 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
+"""Variable storage for the jaxpr interpreter."""
+
 from collections import defaultdict
-from typing import Any, Protocol, Sequence, override, runtime_checkable
+from collections.abc import Sequence
+from typing import Any, Protocol, override, runtime_checkable
 
 import numpy as np
 from jax import Array
@@ -20,6 +23,8 @@ class _HasDTypeAndShape(Protocol):
 
 
 class InterpreterEnvironment:
+    """Values of a jaxpr's variables during interpretation, each dropped after its last read."""
+
     env: dict[Var, Any]
     reference_counter: dict[Var, int]
 

@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
+from typing import Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -16,7 +17,10 @@ import pytest
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from kups.core import units
+from kups.core.units import E_A, E_K, E_KG, E_M, E_S
 from kups.core.utils.segment import bincount, segment_sum, segment_take
+from test.units import EV, A
 
 type Case = tuple[Array, Array, int]
 type Loss = Callable[[Array], Array]
@@ -523,7 +527,7 @@ class TestSegmentSum:
         # A dropped update writes nothing, so there is no slot to fill and the sum
         # takes no `fill_value`, no more than `jax.ops.segment_sum` does.
         with pytest.raises(TypeError, match="fill_value"):
-            # pyrefly: ignore [unexpected-keyword]
+            # pyrefly: ignore [no-matching-overload]
             segment_sum(data, POISON, 4, fill_value=1.0)
 
     @pytest.mark.parametrize("mode", MODES)
@@ -709,6 +713,11 @@ class TestSegmentTake:
             segment_take(table, POISON, fill_value=7), [1, 7, 3, 2, 7, 7, 7]
         )
 
+    def test_narrow_index_dtype(self) -> None:
+        """int8 ids widen for the appended zero row of a longer table."""
+        ids = jnp.array([127, -1], jnp.int8)
+        npt.assert_array_equal(segment_take(jnp.arange(200.0), ids), [127.0, 0.0])
+
     def test_rejects_bad_arguments(self) -> None:
         """Scalar tables, scalar ids, unsupported modes, and a nonzero clipped fill."""
         table = jnp.arange(4, dtype=jnp.float32)
@@ -721,3 +730,45 @@ class TestSegmentTake:
                 segment_take(table, POISON, mode=mode)
         with pytest.raises(ValueError, match="fill_value.*clip"):
             segment_take(table, POISON, mode="clip", fill_value=9.0)
+
+
+class _InUnit(Protocol):
+    @overload
+    def __call__(self, x: Array, unit: float, /) -> Array: ...
+    @overload
+    def __call__(
+        self, x: Array, unit: units.Unit[E_M, E_KG, E_S, E_A, E_K], /
+    ) -> units.Quantity[E_M, E_KG, E_S, E_A, E_K]: ...
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x, u: segment_sum(x * u, POISON[:3], 2), id="sum"),
+        pytest.param(
+            lambda x, u: segment_sum(x * u, jnp.zeros(3, int), 1), id="sum_one"
+        ),
+        pytest.param(
+            lambda x, u: segment_take(x * u, POISON, fill_value=-1.0 * u), id="take"
+        ),
+        pytest.param(
+            lambda x, unit: segment_take(x * unit, POISON), id="take_zero_fill"
+        ),
+    ],
+)
+def test_quantity_keeps_dimension(fn: _InUnit) -> None:
+    """A length goes through as its magnitudes and comes back a length."""
+    rows = jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    out = fn(rows, A)
+    assert units.dim_of(out) == units.dim_of(A)
+    npt.assert_allclose(out.to(A), fn(rows, 1.0))
+
+
+@pytest.mark.parametrize("fill_value", [7.0 * EV, 7.0], ids=["energy", "plain"])
+def test_take_rejects_fill_of_another_dimension(
+    fill_value: units.Energy | float,
+) -> None:
+    """A fill must measure what the data does, a plain fill included."""
+    with pytest.raises(units.DimensionError, match="fill_value"):
+        # pyrefly: ignore[no-matching-overload]
+        segment_take(jnp.ones((3, 2)) * A, POISON, fill_value=fill_value)

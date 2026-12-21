@@ -16,6 +16,7 @@ import scipy.optimize
 from jax import Array
 from scipy.special import erfc
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell, Periodic3D
 from kups.core.data import Table
 from kups.core.neighborlist import NeighborListPoints
@@ -23,6 +24,13 @@ from kups.core.typing import DTypeLike, HasCell, HasCharges, ParticleId, SystemI
 from kups.core.utils.jax import dataclass, field, is_traced, no_jax_tracing
 
 type ReciprocalGridBound = tuple[int, int, int]
+
+# Dimension of the Ewald truncation-error estimates: an energy over ``k_e``.
+type SquaredChargePerLength = units.Quantity[-1, 0, 2, 2, 0]
+
+# The parameter search brackets are tuned on atomistic systems, so they scale
+# with an atomistic length.
+_SEARCH_LENGTH = 1.0 * units.catalog.angstrom  # noqa: KUP012
 
 # Default reciprocal workspace limits and backends that use phase grids.
 _DEFAULT_RECIPROCAL_PARTICLE_CHUNK = 1024
@@ -46,19 +54,29 @@ class IsEwaldPointData(HasCharges, NeighborListPoints, Protocol):
 class EwaldParameters:
     """Per-system cutoffs and reciprocal shifts prepared before evaluation.
 
-    ``reciprocal_lattice_shifts`` stores sphere-filtered shifts padded for
-    batching. ``reciprocal_shift_bound`` always stores three axis bounds.
-    ``(0, 0, 0)`` selects explicit sums over the shifts; other bounds select
-    factored phase grids over that box, from which the shifts are gathered.
     Rebuild parameters and the structure-factor cache when changing the cell
-    or cutoff. ``reciprocal_dtype`` is the precision of structure-factor
-    evaluations; ``float32`` is much faster on GPUs with slow double precision.
+    or cutoff.
+
+    Attributes:
+        alpha: Screening parameter in 1/Å per system.
+        cutoff: Real-space cutoff in Å per system.
+        reciprocal_lattice_shifts: Sphere-filtered integer reciprocal shifts per
+            system, zero-padded to a common count, shape ``(n_kvecs, 3)``.
+        k_max: Reciprocal cutoff in 1/Å per system.
+        reciprocal_shift_bound: Three axis bounds; ``(0, 0, 0)`` selects explicit
+            sums over the shifts, other bounds select factored phase grids over
+            that box, from which the shifts are gathered.
+        reciprocal_particle_chunk_size: Maximum particles per response tile.
+        reciprocal_k_chunk_size: Maximum explicit k-vectors per tile; also sets
+            the grid workspace budget.
+        reciprocal_dtype: Precision of structure-factor evaluations; ``float32``
+            is much faster on GPUs with slow double precision.
     """
 
-    alpha: Table[SystemId, Array]  # (n_graphs,)
-    cutoff: Table[SystemId, Array]  # (n_graphs,)
+    alpha: Table[SystemId, units.Wavenumber]  # (n_graphs,)
+    cutoff: Table[SystemId, units.Length]  # (n_graphs,)
     reciprocal_lattice_shifts: Table[SystemId, Array]  # (n_graphs, n_kvecs, 3)
-    k_max: Table[SystemId, Array]
+    k_max: Table[SystemId, units.Wavenumber]
     reciprocal_shift_bound: ReciprocalGridBound = field(static=True, default=(0, 0, 0))
     reciprocal_particle_chunk_size: int = field(
         static=True, default_factory=_default_reciprocal_particle_chunk
@@ -74,8 +92,8 @@ class EwaldParameters:
         cls,
         charges: Table[ParticleId, IsEwaldPointData],
         cell: Table[SystemId, HasCell[Periodic3D]],
-        epsilon_total: float = 1e-8,
-        real_cutoff: float | None = None,
+        epsilon_total: SquaredChargePerLength,
+        real_cutoff: units.Length | None = None,
         *,
         reciprocal_particle_chunk_size: int | None = None,
         reciprocal_k_chunk_size: int = _DEFAULT_RECIPROCAL_K_CHUNK,
@@ -86,8 +104,9 @@ class EwaldParameters:
         Args:
             charges: Particle table with charges and system assignments.
             cell: System table with periodic cells.
-            epsilon_total: Target combined real-space and reciprocal-space error.
-            real_cutoff: Optional fixed real-space cutoff in Å.
+            epsilon_total: Target combined real-space and reciprocal-space error,
+                an energy over the Coulomb constant.
+            real_cutoff: Optional fixed real-space cutoff.
             reciprocal_particle_chunk_size: Maximum particles per response tile;
                 defaults to 8192 on GPU and 1024 elsewhere.
             reciprocal_k_chunk_size: Maximum explicit k-vectors per tile; also sets the grid workspace budget.
@@ -98,22 +117,24 @@ class EwaldParameters:
         """
         n_systems = len(cell.keys)
         sys_idx = np.asarray(charges.data.system.indices_in(cell.keys))
-        charge_values = np.asarray(charges.data.charges)
-        cell_list = [cell.data.cell[i] for i in range(n_systems)]
+        charge_values = charges.data.charges
+        # Frames whose parameters differ in shape, such as relaxation cells, cannot
+        # drop the batch axis, so each system's cell is a one-row slice.
+        cell_list = [cell.data.cell[i : i + 1] for i in range(n_systems)]
         estimates = [
             estimate_ewald_parameters(
                 charge_values[sys_idx == i],
-                u,
+                system_cell,
                 real_cutoff=real_cutoff,
                 epsilon_total=epsilon_total,
             )
-            for i, u in enumerate(cell_list)
+            for i, system_cell in enumerate(cell_list)
         ]
         return cls.from_cutoffs(
             cell,
-            alpha=cell.set_data(jnp.asarray([est.alpha for est in estimates])),
-            cutoff=cell.set_data(jnp.asarray([est.real_cutoff for est in estimates])),
-            k_max=cell.set_data(jnp.asarray([est.k_max for est in estimates])),
+            alpha=cell.set_data(units.stack([est.alpha for est in estimates])),
+            cutoff=cell.set_data(units.stack([est.real_cutoff for est in estimates])),
+            k_max=cell.set_data(units.stack([est.k_max for est in estimates])),
             reciprocal_particle_chunk_size=reciprocal_particle_chunk_size,
             reciprocal_k_chunk_size=reciprocal_k_chunk_size,
             reciprocal_dtype=reciprocal_dtype,
@@ -124,9 +145,9 @@ class EwaldParameters:
     def from_cutoffs(
         cls,
         cell: Table[SystemId, HasCell[Periodic3D]],
-        alpha: Table[SystemId, Array],
-        cutoff: Table[SystemId, Array],
-        k_max: Table[SystemId, Array],
+        alpha: Table[SystemId, units.Wavenumber],
+        cutoff: Table[SystemId, units.Length],
+        k_max: Table[SystemId, units.Wavenumber],
         *,
         reciprocal_particle_chunk_size: int | None = None,
         reciprocal_k_chunk_size: int = _DEFAULT_RECIPROCAL_K_CHUNK,
@@ -136,9 +157,9 @@ class EwaldParameters:
 
         Args:
             cell: System table with periodic cells.
-            alpha: Screening parameters in 1/Å.
-            cutoff: Real-space cutoffs in Å.
-            k_max: Reciprocal cutoffs in 1/Å.
+            alpha: Screening parameters.
+            cutoff: Real-space cutoffs.
+            k_max: Reciprocal cutoffs.
             reciprocal_particle_chunk_size: Maximum particles per response tile;
                 defaults to 8192 on GPU and 1024 elsewhere.
             reciprocal_k_chunk_size: Maximum k-vectors per tile.
@@ -168,13 +189,21 @@ class EwaldParameters:
 
 @dataclass
 class EwaldParameterEstimates:
-    """Estimated optimal Ewald parameters for given accuracy."""
+    """Estimated optimal Ewald parameters for given accuracy.
 
-    alpha: float
-    real_cutoff: float
-    k_max: float
-    error_real: float
-    error_recip: float
+    Attributes:
+        alpha: Screening parameter in 1/Å.
+        real_cutoff: Real-space cutoff in Å.
+        k_max: Reciprocal cutoff in 1/Å.
+        error_real: Estimated real-space error.
+        error_recip: Estimated reciprocal-space error.
+    """
+
+    alpha: units.Wavenumber
+    real_cutoff: units.Length
+    k_max: units.Wavenumber
+    error_real: SquaredChargePerLength
+    error_recip: SquaredChargePerLength
 
 
 def _minimize_on_grid(
@@ -193,40 +222,53 @@ def _cutoff_for_error(
 
 @no_jax_tracing
 def estimate_ewald_parameters(
-    charges: Array | np.ndarray,
+    charges: units.Charge,
     cell: Cell[AnyPeriodicity],
     /,
-    real_cutoff: float | None = None,
-    alpha: float | None = None,
-    epsilon_total: float = 1e-8,
+    real_cutoff: units.Length | None = None,
+    alpha: units.Wavenumber | None = None,
+    *,
+    epsilon_total: SquaredChargePerLength,
 ) -> EwaldParameterEstimates:
     """Estimate cutoffs and screening for one system before JIT compilation.
 
     Split ``epsilon_total`` equally between real and reciprocal error targets.
+    The search runs on magnitudes in the charges' base.
 
     Args:
-        charges: Charges in e for one system, shaped ``(n_particles,)``.
-        cell: Single simulation cell.
-        real_cutoff: Optional fixed real-space cutoff in Å; otherwise optimized.
-        alpha: Optional screening parameter in 1/Å; ignored with a fixed real cutoff.
-        epsilon_total: Target combined real-space and reciprocal-space error.
+        charges: Charges of one system, shaped ``(n_particles,)``.
+        cell: Single simulation cell, also as a batch of one.
+        real_cutoff: Optional fixed real-space cutoff; otherwise optimized.
+        alpha: Optional screening parameter; ignored with a fixed real cutoff.
+        epsilon_total: Target combined real-space and reciprocal-space error,
+            an energy over the Coulomb constant.
 
     Returns:
         Screening, cutoffs and estimated errors.
     """
-    charges_np = np.asarray(charges)
-    net_charge = float(charges_np.astype(np.float64).sum())
+    bs = units.base_of(charges)
+
+    def host(q: units.Quantity[int, int, int, int, int]) -> np.ndarray:
+        return np.asarray(q.rebase(bs).value)
+
+    fixed_cutoff = None if real_cutoff is None else float(host(real_cutoff))
+    fixed_alpha = None if alpha is None else float(host(alpha))
+    charges_np = host(charges)
+    net_charge = float(charges_np.astype(np.float64).sum()) / float(
+        host(units.constants.e)
+    )
     if abs(net_charge) > 1e-6:
         warnings.warn(
             f"System is not charge neutral (net charge {net_charge:.4g} e); "
             "the neutralizing-background correction will be applied.",
             stacklevel=2,
         )
-    volume = np.asarray(cell.volume)
+    volume = float(host(cell.volume).squeeze())
     squared_charge = np.vdot(charges_np, charges_np)
     n_particles = charges_np.size
-    max_radius = float(np.min(cell.perpendicular_lengths, axis=0)) / 2
-    target = epsilon_total / 2
+    max_radius = float(np.min(host(cell.perpendicular_lengths))) / 2
+    target = float(host(epsilon_total)) / 2
+    scale = float(host(_SEARCH_LENGTH))
     lattice_length = volume ** (1 / 3)
 
     def real_error(cutoff: float, alpha: float):
@@ -247,9 +289,13 @@ def estimate_ewald_parameters(
     def cutoffs(alpha: float) -> tuple[float, float]:
         return (
             _cutoff_for_error(
-                lambda r: real_error(r, alpha), (0.01, min(20.0, max_radius)), target
+                lambda r: real_error(r, alpha),
+                (0.01 * scale, min(20.0 * scale, max_radius)),
+                target,
             ),
-            _cutoff_for_error(lambda k: reciprocal_error(k, alpha), (0.1, 5.0), target),
+            _cutoff_for_error(
+                lambda k: reciprocal_error(k, alpha), (0.1 / scale, 5.0 / scale), target
+            ),
         )
 
     def total_cost(alpha: float) -> float:
@@ -262,69 +308,74 @@ def estimate_ewald_parameters(
         real_cost = rc**3 * n_particles / volume * 4 / 3 * np.pi
         return float(real_cost + n_kvecs)
 
-    if real_cutoff is not None:
+    if fixed_cutoff is not None:
         # erfc(alpha * cutoff) = cutoff * target fixes alpha for this cutoff.
-        result = scipy.optimize.minimize_scalar(
-            lambda z: abs(erfc(z) - real_cutoff * target)
-        )
+        def erfc_residual(z: float) -> float:
+            return abs(erfc(z) - fixed_cutoff * target)
+
+        result = scipy.optimize.minimize_scalar(erfc_residual)
         if not result.success:
             raise ValueError("Failed to find alpha for given real space cutoff.")
-        alpha_opt = result.x / real_cutoff
-        rc_opt = real_cutoff
+        alpha_opt = result.x / fixed_cutoff
+        rc_opt = fixed_cutoff
         kc_opt = 2 * alpha_opt * np.sqrt(-np.log(target))
     else:
         alpha_opt = (
-            _minimize_on_grid(total_cost, (0.001, 2), samples=400)
-            if alpha is None
-            else alpha
+            _minimize_on_grid(total_cost, (0.001 / scale, 2 / scale), samples=400)
+            if fixed_alpha is None
+            else fixed_alpha
         )
         rc_opt, kc_opt = cutoffs(alpha_opt)
         if rc_opt <= 0 or kc_opt <= 0 or rc_opt == np.inf or kc_opt == np.inf:
             raise ValueError("Invalid cutoff values computed")
 
+    error_dim = units.dim_of(epsilon_total)
     return EwaldParameterEstimates(
-        alpha=alpha_opt,
-        real_cutoff=rc_opt,
-        k_max=kc_opt,
-        error_real=real_error(rc_opt, alpha_opt),
-        error_recip=reciprocal_error(kc_opt, alpha_opt),
+        alpha=units.from_dim(alpha_opt, units.WAVENUMBER, bs),
+        real_cutoff=units.from_dim(rc_opt, units.LENGTH, bs),
+        k_max=units.from_dim(kc_opt, units.WAVENUMBER, bs),
+        error_real=units.from_dim(real_error(rc_opt, alpha_opt), error_dim, bs),
+        error_recip=units.from_dim(reciprocal_error(kc_opt, alpha_opt), error_dim, bs),
     )
 
 
-def _reciprocal_vectors(cell: Cell[AnyPeriodicity]) -> np.ndarray:
-    """Reciprocal lattice vectors (rows, including the 2π factor) on the host."""
-    return np.asarray(cell.inverse_vectors).mT * 2 * np.pi
+def _reciprocal_vectors(cell: Cell[AnyPeriodicity], bs: units.BaseSystem) -> np.ndarray:
+    """Reciprocal lattice vectors in ``bs`` (rows, with the 2π factor) on the host."""
+    vectors = np.asarray(cell.inverse_vectors.rebase(bs).value)
+    return vectors.reshape(3, 3).T * 2 * np.pi
 
 
 @no_jax_tracing
-def reciprocal_grid_bound(cell: Cell[AnyPeriodicity], kmax: float) -> int:
+def reciprocal_grid_bound(cell: Cell[AnyPeriodicity], kmax: units.Wavenumber) -> int:
     """Uniform coefficient bound enclosing the reciprocal kmax sphere.
 
     Args:
-        cell: Cell defining the reciprocal lattice.
-        kmax: Maximum reciprocal-vector magnitude in 1/Å.
+        cell: Cell defining the reciprocal lattice, also as a batch of one.
+        kmax: Maximum reciprocal-vector magnitude.
 
     Returns:
         Integer bound enclosing the reciprocal cutoff sphere.
     """
-    min_length = np.linalg.svd(_reciprocal_vectors(cell), compute_uv=False).min()
-    return int(np.ceil(kmax / min_length))
+    bs = units.base_of(kmax)
+    min_length = np.linalg.svd(_reciprocal_vectors(cell, bs), compute_uv=False).min()
+    return int(np.ceil(float(kmax.value) / min_length))
 
 
 @no_jax_tracing
-def kvecs_from_kmax(cell: Cell[AnyPeriodicity], kmax: float) -> np.ndarray:
+def kvecs_from_kmax(cell: Cell[AnyPeriodicity], kmax: units.Wavenumber) -> np.ndarray:
     """Integer half-space lattice coefficients within the reciprocal kmax sphere.
 
     Args:
-        cell: Cell defining the reciprocal lattice.
-        kmax: Maximum reciprocal-vector magnitude in 1/Å.
+        cell: Cell defining the reciprocal lattice, also as a batch of one.
+        kmax: Maximum reciprocal-vector magnitude.
 
     Returns:
         Integer half-space lattice coefficients shaped ``(n_kvecs, 3)``.
     """
+    k = float(kmax.value)
     vecs = reciprocal_grid_shifts(reciprocal_grid_bound(cell, kmax))
-    kvecs = vecs @ _reciprocal_vectors(cell)
-    return vecs[np.sum(kvecs**2, axis=-1) <= kmax**2]
+    kvecs = vecs @ _reciprocal_vectors(cell, units.base_of(kmax))
+    return vecs[np.sum(kvecs**2, axis=-1) <= k**2]
 
 
 def reciprocal_grid_index(
@@ -369,17 +420,25 @@ def reciprocal_grid_shifts(bound: int | ReciprocalGridBound) -> np.ndarray:
 
 @no_jax_tracing
 def prepare_reciprocal_shifts(
-    cells: Cell[Periodic3D], k_max: Array, *, grid: bool
+    cells: Cell[Periodic3D], k_max: units.Wavenumber, *, grid: bool
 ) -> tuple[Array, ReciprocalGridBound]:
     """Batch sphere-filtered shifts, padded to a common count.
 
     With ``grid``, the bound is the tightest common enclosing grid of all
     systems, including batches with different cells; otherwise ``(0, 0, 0)``.
+
+    Args:
+        cells: Batched cells, one per system.
+        k_max: Reciprocal cutoffs, shaped ``(n_systems,)``.
+        grid: Whether to return the enclosing phase-grid bound.
+
+    Returns:
+        Padded integer shifts ``(n_systems, n_kvecs, 3)`` and the grid bound.
     """
-    cutoffs = np.asarray(k_max)
+    cutoffs = np.asarray(units.magnitudes(k_max))
     if np.any(~np.isfinite(cutoffs)) or np.any(cutoffs < 0):
         raise ValueError("Reciprocal cutoffs must be finite and nonnegative")
-    shifts = [kvecs_from_kmax(cells[i], k) for i, k in enumerate(cutoffs)]
+    shifts = [kvecs_from_kmax(cells[i : i + 1], k_max[i]) for i in range(len(cutoffs))]
     if not shifts:
         return jnp.zeros((0, 0, 3), dtype=int), (0, 0, 0)
     capacity = max(map(len, shifts))

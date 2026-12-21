@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, override
+from typing import Annotated, Any, NamedTuple, override
 
 import ase
 import ase.data
@@ -17,9 +18,16 @@ import numpy as np
 from jax import Array
 from pydantic import BaseModel, Field, model_validator
 
+from kups.application.utils.data import Scalar
 from kups.application.utils.particles import Particles, particles_from_ase
-from kups.core.cell import AnyPeriodicity, Cell, is_3d_periodic, make_supercell
-from kups.core.constants import BOLTZMANN_CONSTANT, KELVIN, PASCAL
+from kups.core import units
+from kups.core.cell import (
+    AnyPeriodicity,
+    Cell,
+    is_3d_periodic,
+    make_supercell,
+    zero_gradient_cell,
+)
 from kups.core.data import Index, Table
 from kups.core.data.buffered import Buffered
 from kups.core.data.index import SupportsSorting
@@ -35,7 +43,8 @@ from kups.core.typing import (
     ParticleId,
     SystemId,
 )
-from kups.core.utils.jax import dataclass, field, jit, key_chain, tree_zeros_like
+from kups.core.units import catalog as u
+from kups.core.utils.jax import dataclass, field, jit, key_chain
 from kups.core.utils.kahan import KahanSummand
 from kups.core.utils.quaternion import Quaternion
 from kups.mcmc.fugacity import peng_robinson_log_fugacity
@@ -49,28 +58,31 @@ class AdsorbateConfig(BaseModel):
     masses, and atomic numbers are auto-derived from ASE if omitted.
     """
 
-    critical_temperature: float
-    """Critical temperature (K) for Peng-Robinson EOS."""
-    critical_pressure: float
-    """Critical pressure (Pa) for Peng-Robinson EOS."""
+    critical_temperature: Annotated[units.Temperature, Scalar]
+    """Critical temperature for Peng-Robinson EOS."""
+    critical_pressure: Annotated[units.Pressure, Scalar]
+    """Critical pressure for Peng-Robinson EOS."""
     acentric_factor: float
     """Acentric factor (dimensionless)."""
-    positions: tuple[tuple[float, float, float], ...]
-    """Atom positions within the molecule, relative to its centre of mass (Ang)."""
+    positions: units.Length
+    """Atom positions within the molecule, relative to its centre of mass."""
     symbols: tuple[str, ...]
     """Element symbols for each atom in the molecule."""
-    charges: tuple[float, ...] = ()
-    """Partial charges on each atom (e). Defaults to zeros."""
-    masses: tuple[float, ...] = ()
-    """Atomic masses (amu). Derived from ``atomic_numbers`` via ASE if omitted;
-    an atomic number of 0 yields a massless virtual site."""
+    # pyrefly: ignore[bad-assignment]
+    charges: units.Charge = None
+    """Partial charges on each atom. Defaults to zeros."""
+    # pyrefly: ignore[bad-assignment]
+    masses: units.Mass = None
+    """Atomic masses. Derived from ``atomic_numbers`` via ASE if omitted; an
+    atomic number of 0 yields a massless virtual site."""
     atomic_numbers: tuple[int, ...] = ()
     """Atomic numbers (0 for virtual sites). Derived from symbols via ASE if
     omitted; underscore suffixes are ignored (``O_co2`` resolves as ``O``)."""
 
     @model_validator(mode="before")
     @classmethod
-    def _fill_defaults_from_ase(cls, data: dict) -> dict:  # type: ignore[override]
+    # pyrefly: ignore[implicit-any-type-argument]
+    def _fill_defaults_from_ase(cls, data: dict) -> dict:
         """Derive charges, atomic numbers, and masses from symbols when absent.
 
         Masses derive from ``atomic_numbers``; an explicit atomic number of 0
@@ -80,14 +92,14 @@ class AdsorbateConfig(BaseModel):
         ``atomic_numbers`` (0 for virtual sites) or ``masses`` explicitly.
         """
         symbols = data.get("symbols", ())
-        if not data.get("charges"):
-            data["charges"] = tuple(0.0 for _ in symbols)
+        if data.get("charges") is None:
+            data["charges"] = jnp.zeros(len(symbols)) * u.e
         explicit_numbers = bool(data.get("atomic_numbers"))
         if not explicit_numbers:
             data["atomic_numbers"] = tuple(
                 ase.data.atomic_numbers.get(s.split("_")[0], 0) for s in symbols
             )
-        if not data.get("masses"):
+        if data.get("masses") is None:
             zs = data["atomic_numbers"]
             if not explicit_numbers and any(z == 0 for z in zs):
                 unknown = [s for s, z in zip(symbols, zs, strict=True) if z == 0]
@@ -98,20 +110,27 @@ class AdsorbateConfig(BaseModel):
                     "Mw/M_n2). Set `atomic_numbers` (0 for massless virtual "
                     "sites) or `masses` explicitly."
                 )
-            data["masses"] = tuple(
-                float(ase.data.atomic_masses[z]) if z > 0 else 0.0 for z in zs
+            data["masses"] = (
+                jnp.asarray(
+                    [float(ase.data.atomic_masses[z]) if z > 0 else 0.0 for z in zs]
+                )
+                * u.amu
             )
         return data
 
     @model_validator(mode="after")
-    def _check_per_atom_lengths(self) -> AdsorbateConfig:
-        """Reject per-atom fields whose length differs from ``symbols``."""
+    def _check_per_atom_shapes(self) -> AdsorbateConfig:
+        """Reject per-atom fields whose shape does not match ``symbols``."""
         n = len(self.symbols)
-        for name in ("positions", "charges", "masses", "atomic_numbers"):
-            m = len(getattr(self, name))
-            if m != n:
+        for name, got, want in (
+            ("positions", self.positions.shape, (n, 3)),
+            ("charges", self.charges.shape, (n,)),
+            ("masses", self.masses.shape, (n,)),
+            ("atomic_numbers", (len(self.atomic_numbers),), (n,)),
+        ):
+            if got != want:
                 raise ValueError(
-                    f"`{name}` has {m} entries, expected {n} (one per symbol)"
+                    f"`{name}` has shape {got}, expected {want} (one per symbol)"
                 )
         return self
 
@@ -119,15 +138,13 @@ class AdsorbateConfig(BaseModel):
     def as_particles(self) -> Table[MotifParticleId, MotifParticles]:
         """Convert this adsorbate config into indexed particles with motif data."""
         n = len(self.symbols)
-        assert self.masses is not None
-        assert self.atomic_numbers is not None
-        assert self.charges is not None
+        # Copies keep the config's arrays alive when a run donates its state.
         return Table.arange(
             MotifParticles(
-                positions=jnp.asarray(self.positions),
-                masses=jnp.asarray(self.masses),
+                positions=self.positions.copy(),
+                masses=self.masses.copy(),
                 atomic_numbers=jnp.asarray(self.atomic_numbers),
-                charges=jnp.asarray(self.charges),
+                charges=self.charges.copy(),
                 labels=Index.new(list(map(Label, self.symbols))),
                 motif=Index.integer(
                     jnp.zeros(n, dtype=int),
@@ -142,10 +159,17 @@ class AdsorbateConfig(BaseModel):
 class BlockingSphereConfig(BaseModel):
     """Configuration for a blocking sphere to prevent adsorbate placement in certain regions."""
 
-    center: tuple[float, float, float]
-    """Center of the blocking sphere in Cartesian coordinates (Ang)."""
-    radius: float
-    """Radius of the blocking sphere (Ang)."""
+    center: units.Length
+    """Center of the blocking sphere in Cartesian coordinates, shape ``(3,)``."""
+    radius: Annotated[units.Length, Scalar]
+    """Radius of the blocking sphere."""
+
+    @model_validator(mode="after")
+    def _check_center(self) -> BlockingSphereConfig:
+        """Reject a center that is not a single 3D point."""
+        if self.center.shape != (3,):
+            raise ValueError(f"`center` has shape {self.center.shape}, expected (3,)")
+        return self
 
 
 class HostConfig(BaseModel):
@@ -157,10 +181,10 @@ class HostConfig(BaseModel):
 
     cif_file: str
     """Path to the host structure CIF file."""
-    pressure: float
-    """System pressure (Pa)."""
-    temperature: float
-    """System temperature (K)."""
+    pressure: Annotated[units.Pressure, Scalar]
+    """System pressure."""
+    temperature: Annotated[units.Temperature, Scalar]
+    """System temperature."""
     init_adsorbates: tuple[int, ...] = (0,)
     """Number of initial adsorbates per species to randomly insert."""
     adsorbate_composition: tuple[float, ...] = (1.0,)
@@ -173,27 +197,6 @@ class HostConfig(BaseModel):
     """Blocking spheres preventing adsorbate placement in selected regions. Outer
     tuple is indexed per adsorbate species; each inner tuple lists spheres for that
     species and may have variable length."""
-
-
-class LJConfig(BaseModel):
-    """Lennard-Jones force-field parameters."""
-
-    parameters: dict[str, tuple[float, float]]
-    """Mapping symbol -> (epsilon/kB [K], sigma [Ang]) for each element type."""
-    cutoff: float = 12.0
-    """Real-space cutoff (Ang)."""
-    tail_correction: bool = True
-    """Apply long-range tail correction."""
-
-
-class EwaldCfg(BaseModel):
-    """Ewald summation settings for electrostatic interactions."""
-
-    enabled: bool = True
-    cutoff: float = 12.0
-    """Real-space cutoff (Ang)."""
-    precision: float = 1e-6
-    """Target error tolerance."""
 
 
 class RunConfig(BaseModel):
@@ -220,9 +223,9 @@ class RunConfig(BaseModel):
 class StressResult(NamedTuple):
     """Decomposed stress tensor with potential, tail correction, and ideal gas components."""
 
-    potential: Array
-    tail_correction: Array
-    ideal_gas: Array
+    potential: units.Pressure
+    tail_correction: units.Pressure
+    ideal_gas: units.Pressure
 
 
 @dataclass
@@ -234,18 +237,18 @@ class MotifParticles:
     exchange moves to populate new particle data.
 
     Attributes:
-        positions: Reference atom positions relative to COM (Ang), shape ``(n_atoms, 3)``.
-        masses: Atomic masses (amu), shape ``(n_atoms,)``.
+        positions: Reference atom positions relative to COM, shape ``(n_atoms, 3)``.
+        masses: Atomic masses, shape ``(n_atoms,)``.
         atomic_numbers: Atomic numbers, shape ``(n_atoms,)``.
-        charges: Partial charges (e), shape ``(n_atoms,)``.
+        charges: Partial charges, shape ``(n_atoms,)``.
         labels: Per-atom string labels.
         motif: Index mapping atoms to their species (MotifId).
     """
 
-    positions: Array
-    masses: Array
+    positions: units.Length
+    masses: units.Mass
     atomic_numbers: Array
-    charges: Array
+    charges: units.Charge
     labels: Index[Label]
     motif: Index[MotifId]
 
@@ -256,16 +259,25 @@ class MCMCParticles(Particles):
 
     Attributes:
         group: Index mapping each particle to its molecular group.
+        motif: Index mapping each particle to its template atom in the motif
+            table.
+        position_gradients: Energy gradient w.r.t. positions, shape
+            ``(n_particles, 3)``; zeros unless filled by a stress evaluation.
     """
 
     group: Index[GroupId]
     motif: Index[MotifParticleId]
-    position_gradients: Array = field(default=None)  # type: ignore[assignment]
+    # pyrefly: ignore[bad-assignment]
+    position_gradients: units.Force = field(default=None)
 
     def __post_init__(self) -> None:
         if self.position_gradients is None:
             object.__setattr__(
-                self, "position_gradients", jnp.zeros_like(self.positions)
+                self,
+                "position_gradients",
+                units.zeros(
+                    self.positions.shape, u.eV / u.angstrom, dtype=self.positions.dtype
+                ),
             )
 
     @property
@@ -308,30 +320,39 @@ class MCMCSystems:
 
     Attributes:
         cell: Cell geometry, batched shape ``(n_systems,)``.
-        temperature: Temperature (K), shape ``(n_systems,)``.
-        potential_energy: Total potential energy per system (eV) as a compensated
+        temperature: Temperature, shape ``(n_systems,)``.
+        potential_energy: Total potential energy per system as a compensated
             accumulator, each entry of shape ``(n_systems,)``. Monte Carlo folds
             per-move energy changes into it, so the compensation keeps changes
             far below ``ulp`` of the total from being lost.
-        log_fugacity: Log fugacity per species (dimensionless), shape ``(n_systems, n_species)``.
+        log_fugacity: Fugacity per species in the log domain, shape ``(n_systems, n_species)``.
         cell_gradients: Energy gradients w.r.t. the cell, defaults to zeros.
     """
 
     cell: Cell[Any]
-    temperature: Array
-    potential_energy: KahanSummand[Array]
-    log_fugacity: Array
-    cell_gradients: Cell[Any] = field(default=None)  # type: ignore[assignment]
+    temperature: units.Temperature
+    potential_energy: KahanSummand[units.Energy]
+    log_fugacity: units.Log[units.PressureUnit]
+    # pyrefly: ignore[bad-assignment]
+    cell_gradients: Cell[Any] = field(default=None)
 
     def __post_init__(self) -> None:
         if self.cell_gradients is None:
-            object.__setattr__(self, "cell_gradients", tree_zeros_like(self.cell))
+            object.__setattr__(self, "cell_gradients", zero_gradient_cell(self.cell))
 
     @property
-    def log_activity(self) -> Array:
-        """Log activity: log(fugacity / kT), shape ``(n_systems, n_species)``."""
-        return (
-            self.log_fugacity - jnp.log(self.temperature * BOLTZMANN_CONSTANT)[:, None]
+    def log_activity(self) -> units.Log[units.NumberDensityUnit]:
+        """Activity ``fugacity / kT`` in the log domain, shape ``(n_systems, n_species)``.
+
+        A pressure over an energy is a number density; the logs are measured
+        against ``1/Å³``.
+        """
+        kT = units.constants.k_B * self.temperature
+        ref = 1 / u.angstrom**3
+        return units.Log(
+            self.log_fugacity.log
+            + jnp.log(self.log_fugacity.ref / (kT * ref))[:, None],
+            ref,
         )
 
 
@@ -361,9 +382,13 @@ def _make_molecule(
     rot = Quaternion.random(next(chain))
     tpl = motifs[motif_index]
     n_a = len(tpl.positions)
+
+    def rotate(p: Array) -> Array:
+        return p @ rot
+
     particles = Table.arange(
         MCMCParticles(
-            positions=tpl.positions @ rot + com[None, :],
+            positions=units.apply(rotate, tpl.positions) + com[None, :],
             masses=tpl.masses,
             atomic_numbers=tpl.atomic_numbers,
             charges=tpl.charges,
@@ -390,29 +415,52 @@ def _replicate_host[C: Cell[Any]](
     return make_supercell(cell, replication, particles, pos_lens)
 
 
-def mcmc_state_from_config(
-    key: Array,
+@dataclass
+class PreparedSystem:
+    r"""One fully prepared system — host, motifs, reservoir — awaiting adsorbate placement.
+
+    Holds everything that does not depend on the number of adsorbates placed
+    in a particular macrostate: the parsed host framework, its supercell, the
+    combined adsorbate motif templates, and the reservoir log-fugacity. Callers
+    that need to build multiple single-system states for the same host (e.g.
+    the flat-histogram ``mcmc_nvtw`` entry point that fans out over
+    macrostates $N = 0, \ldots, N_{\max}$) pay the CIF parse and
+    Peng--Robinson evaluation exactly once.
+
+    Attributes:
+        motifs: Concatenated motif templates for all adsorbate species.
+        cell: Simulation cell after optional supercell replication.
+        host_particles: Per-atom host data with sentinel system/group indices
+            (``system=Index.zeros(n_host)``).
+        host_groups: Empty group table (host atoms belong to no group).
+        log_fugacity: Per-species fugacity at the host's $(T, P)$ in the log
+            domain, shape ``(n_species,)``.
+        temperature: Host temperature, scalar.
+    """
+
+    motifs: Table[MotifParticleId, MotifParticles]
+    cell: Cell[AnyPeriodicity]
+    host_particles: Table[ParticleId, MCMCParticles]
+    host_groups: Table[GroupId, MCMCGroup]
+    log_fugacity: units.Log[units.PressureUnit]
+    temperature: units.Temperature
+
+
+def prepare_system(
     host: HostConfig,
     adsorbates: tuple[AdsorbateConfig, ...],
-) -> tuple[
-    Table[ParticleId, MCMCParticles],
-    Table[GroupId, MCMCGroup],
-    Table[SystemId, MCMCSystems],
-    Table[MotifParticleId, MotifParticles],
-]:
-    """Build per-host MCMC state from ASE Atoms and adsorbate configs.
-
-    Host atoms get one group each (sentinel motif). Initial adsorbates
-    from ``host.init_adsorbates`` are placed randomly within the unit cell.
-    Log activity is computed internally via Peng-Robinson EOS.
+) -> PreparedSystem:
+    """Perform the expensive per-host work once: CIF parse, supercell, motifs, fugacity.
 
     Args:
-        key: JAX PRNG key for random adsorbate placement.
-        host: Host configuration.
+        host: Host configuration (CIF path, temperature, pressure, supercell, ...).
         adsorbates: Adsorbate species configurations.
 
     Returns:
-        Tuple of ``(particles, groups, system, motifs)``.
+        A [PreparedSystem][kups.application.mcmc.data.PreparedSystem] bundle
+        ready to be fed into
+        [place_adsorbates][kups.application.mcmc.data.place_adsorbates] any
+        number of times.
     """
     hp, cell, _ = particles_from_ase(host.cif_file)
     assert is_3d_periodic(cell), (
@@ -430,31 +478,20 @@ def mcmc_state_from_config(
     motif_ids = [Table((MotifId(0),), jnp.zeros(1)) for _ in ads_particles]
     motifs, _ = Table.union(ads_particles, motif_ids)
 
-    # Compute log activity via Peng-Robinson EOS
-    crit_temps = jnp.asarray([a.critical_temperature for a in adsorbates])
-    crit_press = jnp.asarray([a.critical_pressure for a in adsorbates])
+    # Compute log fugacity via Peng-Robinson EOS
+    crit_temps = units.stack([a.critical_temperature for a in adsorbates])
+    crit_press = units.stack([a.critical_pressure for a in adsorbates])
     acentric = jnp.asarray([a.acentric_factor for a in adsorbates])
     result = peng_robinson_log_fugacity(
-        jnp.asarray(float(host.pressure)) * PASCAL,
-        jnp.asarray(float(host.temperature)) * KELVIN,
-        crit_press * PASCAL,
-        crit_temps * KELVIN,
+        host.pressure,
+        host.temperature,
+        crit_press,
+        crit_temps,
         acentric,
         jnp.asarray(host.adsorbate_composition),
         jnp.asarray(host.adsorbate_interaction),
     )
 
-    # Host
-    system = Table.arange(
-        MCMCSystems(
-            cell=cell[None],
-            temperature=jnp.array([host.temperature]),
-            potential_energy=KahanSummand.init(jnp.zeros(1)),
-            log_fugacity=result.log_fugacity[None],
-        ),
-        label=SystemId,
-    )
-    # Particles
     host_particles = Table.arange(
         MCMCParticles(
             positions=p.positions,
@@ -478,26 +515,110 @@ def mcmc_state_from_config(
         label=GroupId,
     )
 
-    # Place initial adsorbates
+    return PreparedSystem(
+        motifs=motifs,
+        cell=cell,
+        host_particles=host_particles,
+        host_groups=host_groups,
+        log_fugacity=result.log_fugacity,
+        temperature=host.temperature,
+    )
+
+
+def place_adsorbates(
+    key: Array,
+    prepared: PreparedSystem,
+    init_adsorbates: tuple[int, ...],
+) -> tuple[
+    Table[ParticleId, MCMCParticles],
+    Table[GroupId, MCMCGroup],
+    Table[SystemId, MCMCSystems],
+]:
+    """Place ``init_adsorbates`` per species in a prepared host, yielding a single-system state.
+
+    Args:
+        key: JAX PRNG key for random adsorbate placement.
+        prepared: Output of
+            [prepare_system][kups.application.mcmc.data.prepare_system].
+        init_adsorbates: Number of adsorbates to place per species.
+
+    Returns:
+        ``(particles, groups, system)`` for a single-system build. The caller
+        is responsible for unioning multiple such triples into a batched state.
+    """
+    system = Table.arange(
+        MCMCSystems(
+            cell=prepared.cell[None],
+            temperature=prepared.temperature[None],
+            potential_energy=KahanSummand.init(jnp.zeros(1) * u.eV),
+            log_fugacity=prepared.log_fugacity[None],
+        ),
+        label=SystemId,
+    )
+
     ads_parts: list[Table[ParticleId, MCMCParticles]] = []
     ads_groups: list[Table[GroupId, MCMCGroup]] = []
-    for motif_idx, n_init in enumerate(host.init_adsorbates):
+    for motif_idx, n_init in enumerate(init_adsorbates):
         idx = Index.integer(np.array([motif_idx]), label=MotifId)
         for _ in range(n_init):
             key, subkey = jax.random.split(key)
-            mol_p, mol_g = _make_molecule(motifs, idx, cell, subkey)
+            mol_p, mol_g = _make_molecule(prepared.motifs, idx, prepared.cell, subkey)
             ads_parts.append(mol_p)
             ads_groups.append(mol_g)
 
-    # Merge host + adsorbate parts
     particles, groups = Table.union(
-        [host_particles, *ads_parts], [host_groups, *ads_groups]
+        [prepared.host_particles, *ads_parts],
+        [prepared.host_groups, *ads_groups],
     )
     # Store the maximum motif size
     particles = bind(
         particles, lambda x: (x.data.motif.keys, x.data.group.max_count)
-    ).set((motifs.keys, motifs.data.motif.max_count))
-    return particles, groups, system, motifs
+    ).set((prepared.motifs.keys, prepared.motifs.data.motif.max_count))
+    return particles, groups, system
+
+
+def mcmc_state_from_config(
+    key: Array,
+    host: HostConfig,
+    adsorbates: tuple[AdsorbateConfig, ...],
+) -> tuple[
+    Table[ParticleId, MCMCParticles],
+    Table[GroupId, MCMCGroup],
+    Table[SystemId, MCMCSystems],
+    Table[MotifParticleId, MotifParticles],
+]:
+    """Build per-host MCMC state from ASE Atoms and adsorbate configs.
+
+    Host atoms belong to no group. Initial adsorbates
+    from ``host.init_adsorbates`` are placed randomly within the unit cell.
+    Log fugacity is computed internally via Peng-Robinson EOS. Thin
+    composition of [prepare_system][kups.application.mcmc.data.prepare_system]
+    and [place_adsorbates][kups.application.mcmc.data.place_adsorbates].
+
+    Args:
+        key: JAX PRNG key for random adsorbate placement.
+        host: Host configuration.
+        adsorbates: Adsorbate species configurations.
+
+    Returns:
+        Tuple of ``(particles, groups, system, motifs)``.
+    """
+    prepared = prepare_system(host, adsorbates)
+    particles, groups, system = place_adsorbates(key, prepared, host.init_adsorbates)
+    return particles, groups, system, prepared.motifs
+
+
+def _expected_count(activity: units.NumberDensity, free_volume: units.Volume) -> Array:
+    """Ideal-gas occupancy of a free volume at a reservoir number density.
+
+    Args:
+        activity: Reservoir number density (``fugacity / kT``).
+        free_volume: Volume available to the adsorbate.
+
+    Returns:
+        Expected motif count, dimensionless.
+    """
+    return activity * free_volume
 
 
 @jit
@@ -530,11 +651,17 @@ def estimate_max_adsorbates(
     """
     total_volume = systems.map_data(lambda s: s.cell.volume)
     taken_volume = estimate_occupied_volume(particles, lambda s: s.system)
-    free_volume = (total_volume - taken_volume).map_data(lambda v: jnp.maximum(v, 0.0))
-    min_motif_volume = estimate_occupied_volume(motifs, lambda s: s.motif).data.min()
+    free_volume = (total_volume - taken_volume).map_data(
+        lambda v: units.maximum(v, units.zeros_like(v))
+    )
+    min_motif_volume = units.min(
+        estimate_occupied_volume(motifs, lambda s: s.motif).data
+    )
     capacity = free_volume.map_data(lambda v: v / min_motif_volume)
-    activity = systems.map_data(lambda s: jnp.exp(s.log_activity).max(axis=-1))
-    capacity, ideal = Table.broadcast(capacity, activity * free_volume)
+    activity = systems.map_data(lambda s: s.log_activity.exp().max(axis=-1))
+    capacity, ideal = Table.broadcast(
+        capacity, Table.transform(_expected_count)(activity, free_volume)
+    )
     estimate = jnp.minimum(capacity.data, ideal.data * max_enhancement)
     return capacity.set_data(jnp.floor(estimate).astype(int))
 
@@ -543,7 +670,7 @@ def estimate_occupied_volume[T: HasAtomicNumbers, K: SupportsSorting](
     particles: Table[Any, T],
     group_index: Callable[[T], Index[K]],
     radius_scale: float = 1,
-) -> Table[K, Array]:
+) -> Table[K, units.Volume]:
     """Estimate the volume occupied by particles, grouped by a chosen index.
 
     Each particle is treated as a sphere of its van der Waals radius
@@ -558,9 +685,10 @@ def estimate_occupied_volume[T: HasAtomicNumbers, K: SupportsSorting](
         radius_scale: Scale factor applied to the vdW radii (default 1.0).
 
     Returns:
-        Table mapping each group key to its occupied volume (Ang^3).
+        Table mapping each group key to its occupied volume.
     """
+    # ase tabulates the radii in Angstrom.
     radii = jnp.asarray(ase.data.vdw_radii)[particles.data.atomic_numbers]
     scaled_radii = radii * radius_scale
-    volumes = jnp.nan_to_num(4.0 / 3.0 * jnp.pi * scaled_radii**3)
+    volumes = jnp.nan_to_num(4.0 / 3.0 * jnp.pi * scaled_radii**3) * u.angstrom**3
     return group_index(particles.data).sum_over(volumes)

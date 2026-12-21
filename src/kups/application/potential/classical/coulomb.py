@@ -14,12 +14,16 @@ state need not carry a cutoff field.
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
-from jax import Array
-
+from kups.core import units
 from kups.core.cell import Vacuum
 from kups.core.data import Table
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import Lens, const_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
@@ -40,11 +44,6 @@ from kups.potential.classical.coulomb import (
     IsCoulombGraphParticles,
     make_coulomb_vacuum_potential,
 )
-from kups.potential.common.geometry import (
-    Geometry,
-    PositionsAndCell,
-    position_and_cell_idx_view,
-)
 from kups.potential.common.graph import GRAPH_GEOMETRY, IsGraphProbe
 
 
@@ -60,7 +59,7 @@ class IsCoulombVacuumState(IsCoulombVacuumGraphState, Protocol):
     """:class:`IsCoulombVacuumGraphState` that also carries the cutoff on the state."""
 
     @property
-    def coulomb_cutoff(self) -> Table[SystemId, Array]: ...
+    def coulomb_cutoff(self) -> Table[SystemId, units.Length]: ...
 
 
 @overload
@@ -80,9 +79,9 @@ def make_coulomb_vacuum_from_state[State](
     probe: None = None,
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumState] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -102,9 +101,9 @@ def make_coulomb_vacuum_from_state[State, P: Patch[Any]](
     probe: Probe[State, P, IsGraphProbe[IsCoulombGraphParticles, Literal[2]]],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumState] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
 @overload
@@ -112,7 +111,7 @@ def make_coulomb_vacuum_from_state[State](
     state: Lens[State, IsCoulombVacuumGraphState],
     probe: None = None,
     *,
-    parameters: Table[SystemId, Array],
+    parameters: Table[SystemId, units.Length],
     gradient: None = None,
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumGraphState] = ...,
 ) -> Potential[State, EmptyType, EmptyType, Patch[Any]]: ...
@@ -123,10 +122,10 @@ def make_coulomb_vacuum_from_state[State](
     state: Lens[State, IsCoulombVacuumGraphState],
     probe: None = None,
     *,
-    parameters: Table[SystemId, Array],
-    gradient: Lens[Geometry, PositionsAndCell],
+    parameters: Table[SystemId, units.Length],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumGraphState] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -134,7 +133,7 @@ def make_coulomb_vacuum_from_state[State, P: Patch[Any]](
     state: Lens[State, IsCoulombVacuumGraphState],
     probe: Probe[State, P, IsGraphProbe[IsCoulombGraphParticles, Literal[2]]],
     *,
-    parameters: Table[SystemId, Array],
+    parameters: Table[SystemId, units.Length],
     gradient: None = None,
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumGraphState] = ...,
 ) -> Potential[State, EmptyType, EmptyType, P]: ...
@@ -145,18 +144,18 @@ def make_coulomb_vacuum_from_state[State, P: Patch[Any]](
     state: Lens[State, IsCoulombVacuumGraphState],
     probe: Probe[State, P, IsGraphProbe[IsCoulombGraphParticles, Literal[2]]],
     *,
-    parameters: Table[SystemId, Array],
-    gradient: Lens[Geometry, PositionsAndCell],
+    parameters: Table[SystemId, units.Length],
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
     neighborlist_factory: NeighborListFactory[IsCoulombVacuumGraphState] = ...,
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
-def make_coulomb_vacuum_from_state(
-    state: Any,
+def make_coulomb_vacuum_from_state[State](
+    state: Lens[State, IsCoulombVacuumGraphState],
     probe: Any = None,
     *,
-    parameters: Table[SystemId, Array] | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    parameters: Table[SystemId, units.Length] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
     neighborlist_factory: NeighborListFactory[Any] = AdaptiveNeighborList.from_state,
 ) -> Any:
     """Create a Coulomb vacuum potential from a typed state, optionally with incremental updates.
@@ -177,6 +176,7 @@ def make_coulomb_vacuum_from_state(
         gradient: Relaxation filter ``Lens[Geometry, PositionsAndCell]`` selecting the
             optimizer DOFs. ``None`` computes no gradients (the default). Composed with
             ``GRAPH_GEOMETRY`` into the potential's gradient lens.
+        neighborlist_factory: Builds the neighbor list from the sub-state and cutoff.
 
     Returns:
         Configured Coulomb vacuum [Potential][kups.core.potential.Potential].
@@ -188,12 +188,13 @@ def make_coulomb_vacuum_from_state(
         patch_idx_view = position_and_cell_idx_view
     if probe is not None:
         patch_idx_view = patch_idx_view or empty_patch_idx_view
+    param_state = cast(Lens[State, IsCoulombVacuumState], state)
     if parameters is not None:
         cutoff_view: Any = const_lens(parameters)
     else:
-        cutoff_view = state.focus(lambda x: x.coulomb_cutoff)
+        cutoff_view = param_state.focus(lambda x: x.coulomb_cutoff)
 
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
+    def neighborlist_view(s: State) -> NeighborList[Literal[2]]:
         return neighborlist_factory(state(s), cutoff_view(s))
 
     return make_coulomb_vacuum_potential(

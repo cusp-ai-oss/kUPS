@@ -10,13 +10,12 @@ forces, and Hessians for analysis or initialisation purposes.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Literal, cast
+from collections.abc import Callable
+from typing import Any, Literal, cast
 
-import jax
-import jax.core
 import jax.numpy as jnp
-from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Periodic3D
 from kups.core.data import Index, Table
 from kups.core.lens import Lens, View, lens
@@ -32,7 +31,7 @@ from kups.core.potential import EMPTY_LENS, Potential, PotentialOut
 from kups.core.result import Result, as_result_function
 from kups.core.typing import ExclusionId, HasCell, InclusionId, SystemId
 from kups.core.utils.functools import constant
-from kups.core.utils.jax import dataclass, field, no_jax_tracing
+from kups.core.utils.jax import dataclass, field, is_traced, no_jax_tracing
 from kups.potential.classical.ewald import (
     EwaldLongRangeInput,
     EwaldParameters,
@@ -103,8 +102,7 @@ def evaluate_potential_and_fix[State, Gradients, Hessians, P: Patch[Any]](
         ValueError: If called inside a JAX-traced context.
         RuntimeError: If the potential still fails after ``max_tries`` attempts.
     """
-    is_traced = any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(state))
-    if is_traced:
+    if is_traced(state):
         raise ValueError("potential_and_fix cannot be jax transformed.")
 
     for _ in range(max_tries):
@@ -175,7 +173,7 @@ def evaluate_radius_graph_potential[
     point_cloud: PointCloud[P, S],
     parameters: Parameters,
     *,
-    cutoffs: Table[SystemId, Array],
+    cutoffs: Table[SystemId, units.Length],
     energy_fn: EnergyFunction[
         _RadiusGraphEvalState,
         GraphPotentialInput[Parameters, P, S, Literal[2]],
@@ -244,11 +242,11 @@ def evaluate_radius_graph_potential[
 class _EwaldRadiusGraphPointsImpl:
     """Wraps IsEwaldPointData with inclusion/exclusion for short-range evaluation."""
 
-    positions: Array
+    positions: units.Length
     system: Index[SystemId]
     inclusion: Index[InclusionId]
     exclusion: Index[ExclusionId]
-    charges: Array
+    charges: units.Charge
 
 
 @no_jax_tracing

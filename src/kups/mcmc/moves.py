@@ -22,12 +22,14 @@ Moves generate proposals compatible with [MCMCPropagator][kups.core.propagator.M
 from __future__ import annotations
 
 import abc
-from typing import Any, Callable, Protocol, override, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Protocol, override, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.assertion import runtime_assert
 from kups.core.capacity import Capacity
 from kups.core.cell import AnyPeriodicity, Cell
@@ -47,7 +49,7 @@ from kups.core.propagator import (
     Propagator,
     propose_mixed,
 )
-from kups.core.schedule import PropertyScheduler
+from kups.core.schedule import PropertyScheduler, Scheduler
 from kups.core.typing import (
     DTypeLike,
     GroupId,
@@ -64,7 +66,6 @@ from kups.core.typing import (
 )
 from kups.core.utils.functools import pipe
 from kups.core.utils.jax import dataclass, field, key_chain
-from kups.core.utils.math import triangular_3x3_matmul
 from kups.core.utils.position import (
     center_of_mass,
     to_absolute_positions,
@@ -86,7 +87,6 @@ class HasPositionsGroupSystem(HasPositions, HasGroupIndex, HasSystemIndex, Proto
 
 
 type BatchedPositions = Table[ParticleId, HasPositionsGroupSystem]
-"""Type alias for particle positions with group and system indexing."""
 
 
 class MonteCarloMove[State, Changes](ChangesFn[State, Changes], abc.ABC):
@@ -116,7 +116,7 @@ class ParticlePositionChanges:
     """
 
     particle_ids: Index[ParticleId]
-    new_positions: Array
+    new_positions: units.Length
 
 
 def random_select_groups(
@@ -154,7 +154,7 @@ def random_select_groups(
 class _RotPositions:
     """Internal: positions with group index for rotation helpers."""
 
-    positions: Array
+    positions: units.Length
     group: Index[GroupId]
 
 
@@ -163,7 +163,7 @@ def random_rotate_groups(
     particles: Table[ParticleId, HasPositionsGroupSystem],
     systems: Table[SystemId, HasCell[AnyPeriodicity]],
     step_width: Array,
-) -> Array:
+) -> units.Length:
     """Rotate molecular groups around their centers of mass.
 
     Args:
@@ -190,19 +190,18 @@ def random_rotate_groups(
     rel_positions = rel_positions @ rotations[system]
     new_data = _RotPositions(positions=rel_positions, group=group_index)
     new_rot_particles = Table.arange(new_data, label=ParticleId)
-    new_abs_positions = to_absolute_positions(
+    return to_absolute_positions(
         new_rot_particles,
         cell,
         center_of_masses,
     )
-    return new_abs_positions
 
 
 def translate_groups(
-    translations: Table[SystemId, Array],
+    translations: Table[SystemId, units.Length],
     particles: Table[ParticleId, HasPositionsAndSystemIndex],
     systems: Table[SystemId, HasCell[AnyPeriodicity]],
-) -> Array:
+) -> units.Length:
     """Apply rigid body translations to particles with periodic wrapping.
 
     Args:
@@ -216,8 +215,7 @@ def translate_groups(
     system_ids = particles.data.system
     new_positions = particles.data.positions + translations[system_ids]
     batched_cells = Table(systems.keys, systems.data.cell.materialize())[system_ids]
-    new_positions = batched_cells.wrap(new_positions)
-    return new_positions
+    return batched_cells.wrap(new_positions)
 
 
 def propose_group_translation(
@@ -225,7 +223,7 @@ def propose_group_translation(
     particles: BatchedPositions,
     groups: Table[GroupId, HasSystemIndex],
     systems: Table[SystemId, HasCell[AnyPeriodicity]],
-    step_width: Table[SystemId, Array],
+    step_width: Table[SystemId, units.Length],
     capacity: Capacity[int],
     distribution: SymmetricTranslationDistribution = jax.random.normal,
 ) -> ParticlePositionChanges:
@@ -290,7 +288,7 @@ def propose_reinsertion(
     rel_offsets = jax.random.uniform(next(chain), shape=(n_sys, 3))
     abs_offsets = Table(
         systems.keys,
-        triangular_3x3_matmul(systems.data.cell.vectors, rel_offsets),
+        systems.data.cell.frame.to_real(rel_offsets),
     )
     new_positions = translate_groups(abs_offsets, rotated_particles, systems)
     return ParticlePositionChanges(particle_ids=selected, new_positions=new_positions)
@@ -300,7 +298,7 @@ def propose_particle_translation(
     key: Array,
     particles: BatchedPositions,
     systems: Table[SystemId, HasCell[AnyPeriodicity]],
-    step_width: Table[SystemId, Array],
+    step_width: Table[SystemId, units.Length],
     distribution: SymmetricTranslationDistribution = jax.random.normal,
 ) -> ParticlePositionChanges:
     """Propose a random single-particle translation (one particle per system)."""
@@ -339,7 +337,7 @@ class ParticleTranslationMove[State](MonteCarloMove[State, ParticlePositionChang
 
     positions: View[State, BatchedPositions] = field(static=True)
     systems: View[State, Table[SystemId, HasCell[AnyPeriodicity]]] = field(static=True)
-    step_width: View[State, Table[SystemId, Array]] = field(static=True)
+    step_width: View[State, Table[SystemId, units.Length]] = field(static=True)
     distribution: SymmetricTranslationDistribution = field(
         static=True, default=jax.random.normal
     )
@@ -375,7 +373,7 @@ class GroupTranslationMove[State](MonteCarloMove[State, ParticlePositionChanges]
     particles: View[State, BatchedPositions] = field(static=True)
     groups: View[State, Table[GroupId, HasSystemIndex]] = field(static=True)
     systems: View[State, Table[SystemId, HasCell[AnyPeriodicity]]] = field(static=True)
-    step_width: View[State, Table[SystemId, Array]] = field(static=True)
+    step_width: View[State, Table[SystemId, units.Length]] = field(static=True)
     capacity: View[State, Capacity[int]] = field(static=True)
     distribution: SymmetricTranslationDistribution = field(
         static=True, default=jax.random.normal
@@ -470,14 +468,18 @@ class IsMotifData(Protocol):
     """
 
     @property
-    def positions(self) -> Array: ...
+    def positions(self) -> units.Length: ...
     @property
     def motif(self) -> Index[MotifId]: ...
 
 
 @dataclass
 class SystemIndex:
-    """Index metadata for systems."""
+    """Index metadata for systems.
+
+    Attributes:
+        system: System assignment for each entry.
+    """
 
     system: Index[SystemId]
 
@@ -497,7 +499,7 @@ class ExchangeParticleData:
         motif: Motif-template index for each particle.
     """
 
-    new_positions: Array
+    new_positions: units.Length
     group: Index[GroupId]
     system: Index[SystemId]
     motif: Index[MotifParticleId]
@@ -628,7 +630,7 @@ def insert_random_motif(
     new_positions = motifs.data.positions[particle_idx]
     # Rotate and translate
     rel_offsets = jax.random.uniform(next(chain), shape=(n_sys, 3))
-    abs_offsets = triangular_3x3_matmul(cell.data.vectors, rel_offsets)
+    abs_offsets = cell.data.frame.to_real(rel_offsets)
     rotations = Quaternion.random(next(chain), (n_sys,))
     sys_idx = Index(cell.keys, ins_system_ids)
     new_positions = (
@@ -733,7 +735,7 @@ def delete_random_motif(
     n_deleted = selected.shape[0]
 
     del_particle_data = ExchangeParticleData(
-        new_positions=jnp.zeros((n_deleted, 3), dtype=particles.data.positions.dtype),
+        new_positions=units.zeros_like(particles.data.positions, shape=(n_deleted, 3)),
         system=Index.integer(
             jnp.full(n_deleted, n_sys),
             n=n_sys,
@@ -883,6 +885,8 @@ class IsMCMCMoveState(Protocol):
 
 
 class IsExchangeParticles(HasPositionsGroupSystem, Protocol):
+    """Particle data an exchange move reads: positions, group, system and motif indices."""
+
     @property
     def motif(self) -> Index[MotifParticleId]: ...
 
@@ -891,21 +895,23 @@ class IsTranslationState(IsMCMCMoveState, Protocol):
     """State protocol for group translation MCMC moves."""
 
     @property
-    def translation_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def translation_params(
+        self,
+    ) -> Table[SystemId, ParameterSchedulerState[units.Length]]: ...
 
 
 class IsRotationState(IsMCMCMoveState, Protocol):
     """State protocol for group rotation MCMC moves."""
 
     @property
-    def rotation_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def rotation_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
 
 
 class IsReinsertionState(IsMCMCMoveState, Protocol):
     """State protocol for particle reinsertion MCMC moves."""
 
     @property
-    def reinsertion_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def reinsertion_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
 
 
 class IsDisplacementState(
@@ -928,7 +934,7 @@ class IsGCMCState(IsDisplacementState, Protocol):
     @property
     def motifs(self) -> Table[MotifParticleId, IsMotifData]: ...
     @property
-    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
 
 
 class IsExchangeState(IsMCMCMoveState, Protocol):
@@ -943,14 +949,12 @@ class IsExchangeState(IsMCMCMoveState, Protocol):
     @property
     def motifs(self) -> Table[MotifParticleId, IsMotifData]: ...
     @property
-    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState]: ...
+    def exchange_params(self) -> Table[SystemId, ParameterSchedulerState[Array]]: ...
 
 
-def _scheduler[S](
-    params_lens: Lens[S, Table[SystemId, ParameterSchedulerState]],
-) -> PropertyScheduler[
-    S, Table[SystemId, Array], Table[SystemId, ParameterSchedulerState]
-]:
+def _scheduler[S, Q](
+    params_lens: Lens[S, Table[SystemId, ParameterSchedulerState[Q]]],
+) -> Scheduler[S, Table[SystemId, Array]]:
     """Create a PropertyScheduler for acceptance-based step-width tuning."""
     return PropertyScheduler(params_lens, Table.transform(acceptance_target_schedule))
 
@@ -1037,11 +1041,7 @@ def make_displacement_mcmc_propagator[State, Move: Patch[Any]](
     """
     propose_fns: list[ChangesFn[State, ParticlePositionChanges]] = []
     wts: list[float] = []
-    schedulers: list[
-        PropertyScheduler[
-            State, Table[SystemId, Array], Table[SystemId, ParameterSchedulerState]
-        ]
-    ] = []
+    schedulers: list[Scheduler[State, Table[SystemId, Array]]] = []
 
     if translation_weight > 0:
         propose_fns.append(
@@ -1183,31 +1183,18 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
         def wrapper(key: Array, s: State, /) -> tuple[C, LogProbabilityRatio]:
             return fn(key, s), _zero_ratio(s)
 
-        return wrapper  # type: ignore[return-value]
-
-    def _sched(
-        params_lens: Lens[State, Table[SystemId, ParameterSchedulerState]],
-    ) -> PropertyScheduler[
-        State, Table[SystemId, Array], Table[SystemId, ParameterSchedulerState]
-    ]:
-        return PropertyScheduler(
-            params_lens, Table.transform(acceptance_target_schedule)
-        )
+        return wrapper
 
     propose_fns: list[ChangesFn[State, ExchangeChanges]] = []
     wts: list[float] = []
-    schedulers: list[
-        PropertyScheduler[
-            State, Table[SystemId, Array], Table[SystemId, ParameterSchedulerState]
-        ]
-    ] = []
+    schedulers: list[Scheduler[State, Table[SystemId, Array]]] = []
 
     # Displacement moves (symmetric, lifted to ExchangeChanges)
     _moves: list[
         tuple[
             float,
             Callable[[Array, State], ParticlePositionChanges],
-            Lens[State, Table[SystemId, ParameterSchedulerState]],
+            Scheduler[State, Table[SystemId, Array]],
         ]
     ] = []
     if translation_weight > 0:
@@ -1222,7 +1209,7 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
                     Table(i.translation_params.keys, i.translation_params.data.value),
                     i.move_capacity,
                 ),
-                state.focus(lambda x: x.translation_params),
+                _scheduler(state.focus(lambda x: x.translation_params)),
             )
         )
     if rotation_weight > 0:
@@ -1237,7 +1224,7 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
                     Table(i.rotation_params.keys, i.rotation_params.data.value),
                     i.move_capacity,
                 ),
-                state.focus(lambda x: x.rotation_params),
+                _scheduler(state.focus(lambda x: x.rotation_params)),
             )
         )
     if reinsertion_weight > 0:
@@ -1251,7 +1238,7 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
                     i.systems,
                     i.move_capacity,
                 ),
-                state.focus(lambda x: x.reinsertion_params),
+                _scheduler(state.focus(lambda x: x.reinsertion_params)),
             )
         )
     if exchange_weight <= 0:
@@ -1267,14 +1254,14 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
             _patch,
             tuple(_symmetric(fn) for _, fn, _ in _moves),
             probability_fn,
-            tuple(_sched(params_lens) for _, _, params_lens in _moves),
+            tuple(scheduler for _, _, scheduler in _moves),
             weights=tuple(w for w, _, _ in _moves),
         )
 
-    for w, fn, params_lens in _moves:
+    for w, fn, scheduler in _moves:
         propose_fns.append(_lift_to_exchange(_symmetric(fn)))
         wts.append(w)
-        schedulers.append(_sched(params_lens))
+        schedulers.append(scheduler)
 
     # Exchange move (insert/delete, also symmetric)
     if exchange_weight > 0:
@@ -1306,7 +1293,7 @@ def make_gcmc_mcmc_propagator[State, Move: Patch[Any]](
 
         propose_fns.append(_symmetric(_propose_exchange))
         wts.append(exchange_weight)
-        schedulers.append(_sched(state.focus(lambda x: x.exchange_params)))
+        schedulers.append(_scheduler(state.focus(lambda x: x.exchange_params)))
 
     return MCMCPropagator(
         patch_fn,

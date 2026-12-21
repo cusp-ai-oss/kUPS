@@ -51,16 +51,19 @@ from jax import Array
 
 from kups.core.data.index import Index, SupportsSorting
 from kups.core.data.table import Table
+from kups.core.lens import lens
 from kups.core.typing import PyTree
 from kups.core.utils.jax import dataclass, field, tree_copy
-from kups.relaxation.optimizer import Optimizer
-from kups.relaxation.transforms._segmented_tree import (
+from kups.core.utils.segmented_tree import (
+    single_segment_prefix,
     tree_clip_per_row,
     tree_scale_per_row,
     tree_segment_max,
     tree_vdot,
     tree_where_per_row,
 )
+from kups.relaxation.optimizer import ResetLayout, Resettable
+from kups.relaxation.transforms.fire import FireReset
 
 
 @dataclass
@@ -74,8 +77,8 @@ class ScaleByFire2State:
         n_pos: Per-system count of consecutive positive-power steps
             (LAMMPS ``ntimestep - last_negative``; also the ABC-FIRE bias
             exponent).
-        n_total: Scalar — total update steps taken so far (drives
-            ``delaystep_start``).
+        n_total: Per-system count of update steps taken so far (drives
+            ``delaystep_start``); restarts when a system is reset.
         index_prefix: Tree prefix of the parameter pytree whose leaves are
             ``Index[K]`` objects, captured at init time.
     """
@@ -84,58 +87,80 @@ class ScaleByFire2State:
     dt: Table[SupportsSorting, Array]
     alpha: Table[SupportsSorting, Array]
     n_pos: Table[SupportsSorting, Array]
-    n_total: Array
+    n_total: Table[SupportsSorting, Array]
     index_prefix: PyTree
 
 
+@dataclass(kw_only=True)
+class Fire2Reset[Velocity, PerSystem](FireReset[Velocity, PerSystem]):
+    """FIRE reset fields plus the per-system warmup counter ``n_total``.
+
+    Attributes:
+        n_total: Per-system warmup step counter, or its system index.
+    """
+
+    n_total: PerSystem
+
+
+type Fire2ResetData = Fire2Reset[PyTree, Table[SupportsSorting, Array]]
+type Fire2ResetIndices = Fire2Reset[PyTree, Index[SupportsSorting]]
+
+
+def fire2_reset_layout() -> ResetLayout[
+    ScaleByFire2State, Fire2ResetData, Fire2ResetIndices
+]:
+    """Reset layout for FIRE2: the FIRE fields plus the warmup counter ``n_total``."""
+    return ResetLayout(
+        fields=lens(
+            lambda s: Fire2Reset(
+                velocity=s.velocity,
+                dt=s.dt,
+                alpha=s.alpha,
+                n_pos=s.n_pos,
+                n_total=s.n_total,
+            )
+        ),
+        system_index=lambda s: Fire2Reset(
+            velocity=s.index_prefix,
+            dt=s.dt.index,
+            alpha=s.alpha.index,
+            n_pos=s.n_pos.index,
+            n_total=s.n_total.index,
+        ),
+    )
+
+
 @dataclass
-class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
+class ScaleByFire2[Params](Resettable[Params, ScaleByFire2State]):
     """FIRE 2.0 (with optional ABC-FIRE) with per-system block-diagonal state.
 
-    Per-system port of the LAMMPS-style FIRE 2.0 integrator described in
-    Guénolé et al. 2020, with the ABC-FIRE bias correction
-    (``use_abc=True``) of Echeverri Restrepo & Andric 2023. With a single
-    system this reduces to the algorithm from
-    ``kups.relaxation.optax.scale_by_fire2``; with multiple systems each
-    system independently adapts its own ``dt`` / ``alpha`` / ``n_pos``
-    and sees its own per-system power, norms and ``dmax``.
-
-    The transform follows the optax convention: ``updates`` passed to
-    :meth:`update` is interpreted as the force ``F = -∇L`` (the descent
-    direction). Sign conversion from a raw gradient and any external
-    clipping live in the surrounding
-    :func:`kups.relaxation.optimizer.chain` — see the module docstring
-    for a worked example. The LAMMPS-style ``dmax`` clip configured via
-    :attr:`max_step` is internal to FIRE 2.0 and applies on top of any
-    composed clipping.
+    LAMMPS-style FIRE 2.0 (Guénolé et al. 2020) with optional ABC-FIRE bias
+    correction (Echeverri Restrepo & Andric 2023). Each system adapts its own
+    ``dt``, ``alpha`` and ``n_pos`` from its own power, norms and ``dmax``.
+    Following optax, ``updates`` is the force ``F = -∇L``; sign conversion and
+    external clipping belong in :func:`kups.relaxation.optimizer.chain`.
 
     Attributes:
         dt_start: Initial timestep.
         dt_max: Maximum timestep (LAMMPS ``dtmax``).
         dt_min: Minimum timestep (LAMMPS ``dtmin``).
-        max_step: Per-step displacement bound ``dmax``. ``use_abc=False``
-            applies it as a one-shot ∞-norm timestep rescale
-            (``max_i |Δx_i| ≤ max_step``); ``use_abc=True`` applies it as
-            a per-component velocity clip that persists into the next
-            step. ``None`` disables it. The clip is per-system: each
-            system's ∞-norm or component limit is computed independently.
+        max_step: Per-system displacement bound ``dmax``, or ``None`` to disable.
+            Without ABC it rescales the timestep so ``max_i |Δx_i| ≤ max_step``;
+            with ABC it clips each velocity component and persists.
         f_inc: Factor to grow ``dt`` (LAMMPS ``dtgrow``).
         f_dec: Factor to shrink ``dt`` (LAMMPS ``dtshrink``).
         alpha_start: Initial velocity-mixing parameter (LAMMPS ``alpha0``).
         f_alpha: Factor to decay ``alpha`` (LAMMPS ``alphashrink``).
-        n_min: Minimum positive-power steps before ``dt`` is allowed to
-            grow (LAMMPS ``delaystep``).
+        n_min: Positive-power steps before ``dt`` may grow (LAMMPS ``delaystep``).
         use_abc: If True, apply ABC-FIRE bias correction to the mixing.
-        halfstepback: If True, apply ``x -= 0.5·new_dt·v_old`` on the
-            non-positive-power branch.
-        delaystep_start: If True, suppress ``dt`` shrink and ``alpha``
-            reset while ``n_total < n_min``.
+        halfstepback: If True, apply ``x -= 0.5·new_dt·v_old`` on non-positive power.
+        delaystep_start: If True, suppress ``dt`` shrink and ``alpha`` reset
+            while ``n_total < n_min``.
 
     References:
         * Guénolé et al., *Comput. Mater. Sci.* **175**, 109584 (2020).
-        * Echeverri Restrepo & Andric, *Comput. Mater. Sci.* **218**,
-          111978 (2023).
-        * LAMMPS ``src/min_fire.cpp`` (develop branch).
+        * Echeverri Restrepo & Andric, *Comput. Mater. Sci.* **218**, 111978 (2023).
+        * LAMMPS ``src/min_fire.cpp``.
     """
 
     dt_start: float = field(static=True, default=0.1)
@@ -156,7 +181,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         self, parameters: Params, index_prefix: PyTree | None = None
     ) -> ScaleByFire2State:
         if index_prefix is None:
-            index_prefix = jax.tree.map(lambda x: Index.new((0,) * len(x)), parameters)
+            index_prefix = single_segment_prefix(parameters)
         idx_leaves = jax.tree.leaves(
             index_prefix, is_leaf=lambda x: isinstance(x, Index)
         )
@@ -168,7 +193,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
             dt=Table(keys, jnp.full((n,), self.dt_start)),
             alpha=Table(keys, jnp.full((n,), self.alpha_start)),
             n_pos=Table(keys, jnp.zeros((n,), dtype=jnp.int32)),
-            n_total=jnp.asarray(0, dtype=jnp.int32),
+            n_total=Table(keys, jnp.zeros((n,), dtype=jnp.int32)),
             index_prefix=tree_copy(index_prefix),
         )
 
@@ -186,18 +211,18 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         dt_data = state.dt.data
         alpha_data = state.alpha.data
         float_dtype = dt_data.dtype
-        n_total = state.n_total + 1
+        n_total = state.n_total.data + 1
 
         # ``updates`` IS the force F = -∇L (optax convention); see module
         # docstring. P = v_old · F per system (LAMMPS: vdotfall).
         power = tree_vdot(updates, state.velocity, idx).data
         positive = power > 0.0
 
-        # ----- n_pos (LAMMPS: ntimestep - last_negative) ------------------
+        # n_pos (LAMMPS: ntimestep - last_negative)
         new_n_pos = jnp.where(positive, state.n_pos.data + 1, 0)
         should_increase = positive & (new_n_pos > self.n_min)
 
-        # ----- dt adaptation per system -----------------------------------
+        # dt adaptation per system
         dt_increased = jnp.minimum(dt_data * self.f_inc, self.dt_max)
         dt_decreased = jnp.where(
             dt_data * self.f_dec >= self.dt_min,
@@ -210,7 +235,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
             dt_decreased,
         )
 
-        # ----- alpha adaptation per system --------------------------------
+        # alpha adaptation per system
         alpha_for_mixing = (
             jnp.maximum(alpha_data, 1e-10) if self.use_abc else alpha_data
         )
@@ -224,13 +249,13 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
             jnp.full_like(alpha_data, self.alpha_start),
         )
 
-        # ----- delaystep_start: suppress shrink during startup ------------
+        # delaystep_start: suppress shrink during startup
         if self.delaystep_start:
             in_startup = (~positive) & (n_total < self.n_min)
             new_dt = jnp.where(in_startup, dt_data, new_dt)
             new_alpha = jnp.where(in_startup, alpha_data, new_alpha)
 
-        # ----- Mixing scales (use OLD velocity, per system) --------------
+        # Mixing scales (use OLD velocity, per system)
         v_old_sq = tree_vdot(state.velocity, state.velocity, idx).data
         f_sq = tree_vdot(updates, updates, idx).data
 
@@ -243,7 +268,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
             safe_abc = jnp.maximum(abc, 1e-30)
             scale1 = jnp.where(positive, (1.0 - alpha_for_mixing) / safe_abc, 1.0)
             scale2_raw = jnp.where(
-                f_sq <= 1e-20,  # type: ignore[operator]
+                f_sq <= 1e-20,
                 0.0,
                 (alpha_for_mixing * jnp.sqrt(v_old_sq / jnp.maximum(f_sq, 1e-20)))
                 / safe_abc,
@@ -252,12 +277,12 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         else:
             scale1 = 1.0 - alpha_data
             scale2 = jnp.where(
-                f_sq <= 1e-20,  # type: ignore[operator]
+                f_sq <= 1e-20,
                 0.0,
                 alpha_data * jnp.sqrt(v_old_sq / jnp.maximum(f_sq, 1e-20)),
             )
 
-        # ----- dmax: compute dtv (non-ABC only) per system ----------------
+        # dmax: compute dtv (non-ABC only) per system
         if self.max_step is not None and not self.use_abc:
             abs_v = jax.tree.map(jnp.abs, state.velocity)
             abs_f = jax.tree.map(jnp.abs, updates)
@@ -272,7 +297,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         else:
             dtv = new_dt
 
-        # ----- Half-step backtrack: -0.5·new_dt·v_old per particle --------
+        # Half-step backtrack: -0.5·new_dt·v_old per particle
         if self.halfstepback:
             backtrack = tree_scale_per_row(
                 state.velocity, Table(keys, -0.5 * new_dt), idx
@@ -280,15 +305,15 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         else:
             backtrack = jax.tree.map(jnp.zeros_like, state.velocity)
 
-        # ----- v_pre: zero on P<=0, keep on P>0 ---------------------------
+        # v_pre: zero on P<=0, keep on P>0
         gate = Table(keys, positive.astype(float_dtype))
         v_pre = tree_scale_per_row(state.velocity, gate, idx)
 
-        # ----- Euler-implicit kick: v += dtv · F --------------------------
+        # Euler-implicit kick: v += dtv · F
         scaled_f = tree_scale_per_row(updates, Table(keys, dtv), idx)
         v_int = jax.tree.map(jnp.add, v_pre, scaled_f)
 
-        # ----- Mixing (applied only when P > 0): v = s1·v + s2·F ----------
+        # Mixing (applied only when P > 0): v = s1·v + s2·F
         v_mixed = jax.tree.map(
             jnp.add,
             tree_scale_per_row(v_int, Table(keys, scale1), idx),
@@ -296,7 +321,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
         )
         new_velocity = tree_where_per_row(Table(keys, positive), v_mixed, v_int, idx)
 
-        # ----- ABC per-component dmax clip (P>0 only) ---------------------
+        # ABC per-component dmax clip (P>0 only)
         if self.max_step is not None and self.use_abc:
             effective_limit = jnp.where(
                 positive,
@@ -307,7 +332,7 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
                 new_velocity, Table(keys, effective_limit), idx
             )
 
-        # ----- Position update: dtv · v + (~positive) · backtrack ---------
+        # Position update: dtv · v + (~positive) · backtrack
         main = tree_scale_per_row(new_velocity, Table(keys, dtv), idx)
         not_positive = Table(keys, (1.0 - positive.astype(float_dtype)))
         gated_backtrack = tree_scale_per_row(backtrack, not_positive, idx)
@@ -318,6 +343,14 @@ class ScaleByFire2[Params](Optimizer[Params, ScaleByFire2State]):
             dt=state.dt.set_data(new_dt),
             alpha=state.alpha.set_data(new_alpha),
             n_pos=state.n_pos.set_data(new_n_pos),
-            n_total=n_total,
+            n_total=state.n_total.set_data(n_total),
             index_prefix=idx,
         )
+
+    @property
+    @override
+    def reset_layout(
+        self,
+    ) -> ResetLayout[ScaleByFire2State, Fire2ResetData, Fire2ResetIndices]:
+        """The FIRE fields plus the per-system warmup counter ``n_total``."""
+        return fire2_reset_layout()

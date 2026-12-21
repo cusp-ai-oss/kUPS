@@ -50,14 +50,16 @@ from jax import Array
 
 from kups.core.data.index import Index, SupportsSorting
 from kups.core.data.table import Table
+from kups.core.lens import lens
 from kups.core.typing import PyTree
 from kups.core.utils.jax import dataclass, field, tree_copy
-from kups.relaxation.optimizer import Optimizer
-from kups.relaxation.transforms._segmented_tree import (
+from kups.core.utils.segmented_tree import (
+    single_segment_prefix,
     tree_scale_per_row,
     tree_segment_norm,
     tree_vdot,
 )
+from kups.relaxation.optimizer import ResetLayout, Resettable
 
 
 @dataclass
@@ -80,42 +82,66 @@ class ScaleByFireState:
     index_prefix: PyTree
 
 
+@dataclass(kw_only=True)
+class FireReset[Velocity, PerSystem]:
+    """Resettable FIRE fields, carrying either values or their index prefix.
+
+    ``Velocity`` follows the parameter tree; ``PerSystem`` is a table of values
+    or an index mapping those values to systems.
+
+    Attributes:
+        velocity: Velocity estimate, or its index prefix.
+        dt: Per-system adaptive timestep, or its system index.
+        alpha: Per-system velocity-mixing parameter, or its system index.
+        n_pos: Per-system count of consecutive positive-power steps, or its
+            system index.
+    """
+
+    velocity: Velocity
+    dt: PerSystem
+    alpha: PerSystem
+    n_pos: PerSystem
+
+
+type FireResetData = FireReset[PyTree, Table[SupportsSorting, Array]]
+
+# Velocity rows map to systems.
+type FireResetIndices = FireReset[PyTree, Index[SupportsSorting]]
+
+
+def fire_reset_layout() -> ResetLayout[
+    ScaleByFireState, FireResetData, FireResetIndices
+]:
+    """Reset layout for FIRE: velocity, ``dt``, ``alpha`` and ``n_pos``."""
+    return ResetLayout(
+        fields=lens(
+            lambda s: FireReset(
+                velocity=s.velocity, dt=s.dt, alpha=s.alpha, n_pos=s.n_pos
+            )
+        ),
+        system_index=lambda s: FireReset(
+            velocity=s.index_prefix,
+            dt=s.dt.index,
+            alpha=s.alpha.index,
+            n_pos=s.n_pos.index,
+        ),
+    )
+
+
 @dataclass
-class ScaleByFire[Params](Optimizer[Params, ScaleByFireState]):
+class ScaleByFire[Params](Resettable[Params, ScaleByFireState]):
     """FIRE (Fast Inertial Relaxation Engine) optimizer with per-system state.
 
-    Implements Bitzek et al. *Phys. Rev. Lett.* **97**, 170201 (2006), but
-    every global tree reduction is replaced by a per-system reduction over
-    the ``index_prefix``. Each system independently adapts its own
-    ``dt`` / ``alpha`` / ``n_pos`` and sees its own per-system power and
-    norms.
+    Implements Bitzek et al. *Phys. Rev. Lett.* **97**, 170201 (2006) with
+    every reduction taken per system over ``index_prefix``, so each system
+    adapts its own ``dt``, ``alpha`` and ``n_pos``. Following optax,
+    ``updates`` is the force ``F = -∇L``; sign conversion and clipping belong
+    in :func:`kups.relaxation.optimizer.chain`, e.g.
+    :class:`~kups.relaxation.transforms.ClipByGlobalNorm` before FIRE or
+    :class:`~kups.relaxation.transforms.MaxStepSize` after it.
 
-    The transform follows the optax convention: ``updates`` passed to
-    :meth:`update` is interpreted as the force ``F = -∇L`` (the descent
-    direction). Sign conversion from a raw gradient and any clipping live
-    in the surrounding :func:`kups.relaxation.optimizer.chain` — see the
-    module docstring for a worked example.
-
-    .. note::
-
-        This is the original FIRE 1.0. For most production relaxations
-        prefer :class:`kups.relaxation.transforms.ScaleByFire2`, which
-        Guénolé et al. 2020 (Fig. 4–6) report converges in ~1.5–3×
-        fewer force calls on Lennard-Jones, EAM and Tersoff
-        benchmarks. ABC-FIRE (``ScaleByFire2(use_abc=True)``, Echeverri
-        Restrepo & Andric 2023, Fig. 2–3) is typically a further
-        ~10–40% faster, but takes more aggressive steps and is
-        correspondingly more prone to diverging on poorly conditioned
-        or noisy landscapes — enable it only after a plain FIRE 2.0
-        run is known to be stable. FIRE 1.0 remains useful as a
-        well-tested baseline and for comparison with legacy results.
-
-    Composable clipping:
-
-    * :class:`kups.relaxation.transforms.ClipByGlobalNorm` — per-system
-      L2 cap on the input force (prepend before FIRE).
-    * :class:`kups.relaxation.transforms.MaxStepSize` — per-particle
-      ∞/L2 cap on the output displacement (append after FIRE).
+    :class:`~kups.relaxation.transforms.ScaleByFire2` usually needs 1.5–3×
+    fewer force calls (Guénolé et al. 2020); this class serves as a baseline.
 
     Attributes:
         dt_start: Initial timestep.
@@ -150,7 +176,7 @@ class ScaleByFire[Params](Optimizer[Params, ScaleByFireState]):
         self, parameters: Params, index_prefix: PyTree | None = None
     ) -> ScaleByFireState:
         if index_prefix is None:
-            index_prefix = jax.tree.map(lambda x: Index.new((0,) * len(x)), parameters)
+            index_prefix = single_segment_prefix(parameters)
         idx_leaves = jax.tree.leaves(
             index_prefix, is_leaf=lambda x: isinstance(x, Index)
         )
@@ -179,7 +205,7 @@ class ScaleByFire[Params](Optimizer[Params, ScaleByFireState]):
         # ``updates`` IS the force F = -∇L (optax convention); see module
         # docstring. v <- v + dt[s] · F (per-system dt broadcast per particle).
         velocity = jax.tree.map(
-            lambda v, sf: v + sf,
+            jnp.add,
             state.velocity,
             tree_scale_per_row(updates, state.dt, idx),
         )
@@ -197,7 +223,7 @@ class ScaleByFire[Params](Optimizer[Params, ScaleByFireState]):
         v_scale = state.alpha.set_data(1.0 - state.alpha.data)
         f_scale = state.alpha.set_data(state.alpha.data * v_norm.data / safe_f_norm)
         mixed_velocity = jax.tree.map(
-            lambda a, b: a + b,
+            jnp.add,
             tree_scale_per_row(velocity, v_scale, idx),
             tree_scale_per_row(updates, f_scale, idx),
         )
@@ -242,3 +268,11 @@ class ScaleByFire[Params](Optimizer[Params, ScaleByFireState]):
             n_pos=state.n_pos.set_data(new_n_pos_data),
             index_prefix=idx,
         )
+
+    @property
+    @override
+    def reset_layout(
+        self,
+    ) -> ResetLayout[ScaleByFireState, FireResetData, FireResetIndices]:
+        """Velocities and the per-system ``dt``, ``alpha`` and ``n_pos``."""
+        return fire_reset_layout()

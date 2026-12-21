@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import traceback
+from collections.abc import Sequence
 from typing import Any, Final
 
 import jax
@@ -15,12 +16,13 @@ from jax.core import ShapedArray
 from jax.extend.core import JaxprEqn, Primitive
 from jax.interpreters import ad, batching, mlir
 
+from kups.core import units
 from kups.core.assertion.runtime_assertion import (
-    _NO_ARGS,
     ELEMENTWISE_MAX,
     NO_ARGS,
     Fix,
     LoopMerge,
+    NoArgs,
 )
 from kups.core.utils._jax_compat import (
     manual_axes_kwarg,
@@ -33,14 +35,19 @@ _TRACEBACK_MARKER: Final[str] = "\nAssertion created at:\n"
 def _make_noop_primitive(name: str) -> Primitive:
     primitive = Primitive(name)
     primitive.multiple_results = True
-    primitive.def_impl(lambda *args, **kwargs: args)
-    primitive.def_abstract_eval(lambda *args, **kwargs: args)
-    mlir.register_lowering(
-        primitive,
-        lambda ctx, *args, **kwargs: mlir.lower_fun(
-            lambda *args: args, multiple_results=True
-        )(ctx, *args),
-    )
+
+    def passthrough[T](*args: T, **kwargs: object) -> tuple[T, ...]:
+        return args
+
+    primitive.def_impl(passthrough)
+    primitive.def_abstract_eval(passthrough)
+
+    def noop_p_lowering(
+        ctx: mlir.LoweringRuleContext, *args: object, **kwargs: object
+    ) -> Sequence[mlir.ir.Value[mlir.ir.Type]]:
+        return mlir.lower_fun(passthrough, multiple_results=True)(ctx, *args)
+
+    mlir.register_lowering(primitive, noop_p_lowering)
 
     def noop_p_jvp(
         primals: tuple[Any, ...], tangents: tuple[Any, ...], **kwargs: Any
@@ -81,12 +88,19 @@ def _scalar_bool(x: ShapedArray) -> ShapedArray:
 def _make_constant_primitive(name: str) -> Primitive:
     primitive = Primitive(name)
     primitive.multiple_results = False
-    primitive.def_impl(lambda x: jnp.ones_like(x, shape=(), dtype=jnp.bool))
+
+    def scalar_true(x: Array) -> Array:
+        return jnp.ones_like(x, shape=(), dtype=jnp.bool)
+
+    primitive.def_impl(scalar_true)
     primitive.def_abstract_eval(_scalar_bool)
-    mlir.register_lowering(
-        primitive,
-        lambda ctx, *args, **kwargs: [mlir.ir_constant(True, aval=ctx.avals_out[0])],
-    )
+
+    def constant_p_lowering(
+        ctx: mlir.LoweringRuleContext, *args: object, **kwargs: object
+    ) -> list[mlir.ir.Value[mlir.ir.Type]]:
+        return [mlir.ir_constant(True, aval=ctx.avals_out[0])]
+
+    mlir.register_lowering(primitive, constant_p_lowering)
 
     def constant_p_jvp(
         primals: tuple[Any, ...], tangents: tuple[Any, ...]
@@ -137,76 +151,45 @@ def _capture_traceback() -> str:
 def runtime_assert[State, FixArgs](
     predicate: Array,
     message: str = "",
-    fmt_args: dict[str, Array] | None = None,
+    fmt_args: dict[str, units.Measured] | None = None,
     exception_type: type[Exception] = AssertionError,
     static_info: dict[str, Any] | None = None,
     fix_fn: Fix[State, FixArgs] | None = None,
-    fix_args: FixArgs | _NO_ARGS = NO_ARGS,
+    fix_args: FixArgs | NoArgs = NO_ARGS,
     loop_merge: LoopMerge = ELEMENTWISE_MAX,
 ) -> None:
-    """
-    Create a runtime assertion that integrates with JAX transformations.
+    """Create a runtime assertion that integrates with JAX transformations.
 
-    This function creates assertions that can be traced through JAX transformations
-    including JIT compilation, automatic differentiation, and vectorization. The
-    assertion acts as an identity function during execution but records assertion
-    metadata for later inspection.
+    The assertion traces through ``jit``, autodiff and ``vmap``. It acts as an
+    identity during execution and records its metadata for later inspection.
 
     Args:
         predicate: A boolean array indicating whether the assertion passes
         message: Error message with optional format placeholders (e.g., "Value {val} is invalid")
-        fmt_args: Dictionary mapping format placeholder names to values
+        fmt_args: Dictionary mapping format placeholder names to values; a
+            quantity is formatted as its magnitudes in its own base.
         exception_type: Type of exception to raise if assertion fails during checking
         static_info: Additional metadata for debugging (not traced by JAX)
         fix_fn: Optional function to repair state when assertion fails
-        fix_args: Arguments for the fix function (can be complex PyTree structures)
+        fix_args: Arguments for the fix function, any PyTree
         loop_merge: How ``scan`` and ``while_loop`` fold ``fmt_args`` and
             ``fix_args`` across iterations. Defaults to
             [ELEMENTWISE_MAX][kups.core.assertion.ELEMENTWISE_MAX].
 
     Type Parameters:
         State: Type of state that can be modified by the fix function
-        FixArgs: Type of arguments passed to the fix function (supports PyTree structures)
+        FixArgs: Type of arguments passed to the fix function
 
     Example:
-        Basic assertion:
-        ```python
-        x = jnp.array(5.0)
-        runtime_assert(
-            predicate=x > 0,
-            message="Value must be positive, got {val}",
-            fmt_args={"val": x}
-        )
-        ```
-
-        Assertion with fixing:
         ```python
         runtime_assert(
             predicate=x > threshold,
             message="Value {val} below threshold {thresh}",
             fmt_args={"val": x, "thresh": threshold},
             fix_fn=lambda state, args: jnp.maximum(state, args["min_val"]),
-            fix_args={"min_val": jnp.array(1.0)}
+            fix_args={"min_val": jnp.array(1.0)},
         )
         ```
-
-        Complex PyTree fix_args:
-        ```python
-        complex_args = {
-            "thresholds": {"min": jnp.array(0.1), "max": jnp.array(10.0)},
-            "multipliers": (jnp.array(2.0), jnp.array(3.0))
-        }
-        runtime_assert(
-            predicate=x > 0,
-            message="Invalid value",
-            fix_args=complex_args
-        )
-        ```
-
-    Note:
-        The fix_args parameter supports arbitrarily nested PyTree structures including
-        dictionaries, tuples, and arrays. These are automatically flattened and
-        unflattened during JAX transformations.
     """
     if fmt_args is None:
         fmt_args = {}
@@ -217,10 +200,11 @@ def runtime_assert[State, FixArgs](
     # Convert static_info to hashable format (tuple of key-value pairs)
     static_info_hashable = tuple(sorted(static_info.items()))
 
-    # Prepare inputs: predicate, fmt_args values, fix_args flattened (if present)
-    inputs = [predicate, *fmt_args.values()]
+    # Prepare inputs: predicate, fmt_args values, fix_args flattened (if present).
+    # Primitives bind JAX values only, so quantities enter as their magnitudes.
+    inputs = [predicate, *map(units.magnitudes, fmt_args.values())]
     fix_args_tree = None
-    if not isinstance(fix_args, _NO_ARGS):
+    if not isinstance(fix_args, NoArgs):
         # Flatten fix_args PyTree and add to inputs
         fix_args_flat, fix_args_tree = jax.tree.flatten(fix_args)
         inputs.extend(fix_args_flat)
@@ -243,8 +227,8 @@ def check_assertions(like: Array | None = None) -> Array:
     runtime assertions in the current context.
 
     Args:
-        like: An array whose device placement and sharding will be used for the output.
-            If None, the output will be placed on the default device.
+        like: An array whose device placement and sharding will be used for the
+            output. If None, the output will be placed on the default device.
     Returns:
         A scalar boolean array indicating whether all assertions pass.
     """

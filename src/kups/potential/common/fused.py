@@ -9,14 +9,17 @@ cached cell lists.
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Callable
 from itertools import accumulate
 from operator import itemgetter
-from typing import Any, Callable, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.assertion import runtime_assert
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index, Table, WithIndices
@@ -47,7 +50,6 @@ from kups.core.potential import (
     EMPTY,
     EMPTY_LENS,
     EmptyType,
-    Energy,
     Potential,
     PotentialOut,
     SummedPotential,
@@ -81,13 +83,13 @@ from kups.potential.common.pair import PairBatch, PairEnergy, PairEnergySum, Pai
 
 
 @jax.disable_jit(False)
-def sum_chunks[Rows](
-    consume: Callable[[Rows], Array],
+def sum_chunks[Rows, Out: (Array, units.Energy)](
+    consume: Callable[[Rows], Out],
     rows: Rows,
     chunk_size: int,
     *,
     active: Callable[[Rows], Array] | None = None,
-) -> Array:
+) -> Out:
     """Sum a consumer over equally sized chunks of an already padded pytree.
 
     Only the reduced output crosses chunk boundaries; reverse mode recomputes
@@ -101,19 +103,27 @@ def sum_chunks[Rows](
         raise ValueError("chunk_size must be positive")
     # Reuse the consumer trace for shape discovery and chunk evaluation.
     consume = jax.jit(consume)
-    chunks = jax.tree.map(
-        lambda x: x.reshape(x.shape[0] // chunk_size, chunk_size, *x.shape[1:]), rows
-    )
 
-    sample = jax.tree.map(
-        lambda x: jax.ShapeDtypeStruct((chunk_size, *x.shape[1:]), x.dtype), rows
-    )
+    def to_chunks(x: Array) -> Array:
+        return x.reshape(x.shape[0] // chunk_size, chunk_size, *x.shape[1:])
+
+    chunks = jax.tree.map(to_chunks, rows)
+
+    def chunk_shape(x: Array) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct((chunk_size, *x.shape[1:]), x.dtype)
+
+    sample = jax.tree.map(chunk_shape, rows)
     output = jax.eval_shape(consume, sample)
-    initial = jnp.zeros(output.shape, output.dtype)
+
+    def zeros_of(x: jax.ShapeDtypeStruct) -> Array:
+        return jnp.zeros(x.shape, x.dtype)
+
+    # Map over the output's leaves so a quantity keeps its dimension.
+    initial: Out = jax.tree.map(zeros_of, output)
     if jax.tree.leaves(rows)[0].shape[0] == 0:
         return initial
 
-    def evaluate(chunk: Rows) -> Array:
+    def evaluate(chunk: Rows) -> Out:
         if active is None:
             return consume(chunk)
         return skip_on_cpu(active(chunk), consume, lambda _: initial, chunk)
@@ -122,7 +132,7 @@ def sum_chunks[Rows](
         return evaluate(rows)
 
     @jax.checkpoint
-    def body(total: Array, chunk: Rows) -> tuple[Array, None]:
+    def body(total: Out, chunk: Rows) -> tuple[Out, None]:
         return total + evaluate(chunk), None
 
     total, _ = jax.lax.scan(body, initial, chunks)
@@ -132,9 +142,9 @@ def sum_chunks[Rows](
 class _QueryGeometry(NamedTuple):
     """Per-query lattice vectors, perpendicular widths and culling radius."""
 
-    matrix: Array
-    perpendicular: Array
-    limit: Array
+    matrix: units.Length
+    perpendicular: units.Length
+    limit: units.Length
 
 
 MAX_UNROLLED_QUERY_ROWS = 16
@@ -152,7 +162,12 @@ quadratically with this count."""
 
 @dataclass
 class FusedPotentialInput[Params, Part: NeighborListPoints, Feat]:
-    """Shared parameters and geometry of initialized full/local pair inputs."""
+    """Shared parameters and geometry of initialized full/local pair inputs.
+
+    Attributes:
+        parameters: Pair-term parameters.
+        cloud: Particles and cells of the current state.
+    """
 
     parameters: Params
     cloud: PointCloud[Part, HasCell[AnyPeriodicity]]
@@ -174,6 +189,11 @@ class FusedLocalInput[Params, Part: NeighborListPoints, Feat](
     One query table evaluates its incident energy. Two tables evaluate new
     minus old, including intra-query pairs once and no old-new cross pairs.
     Query vocabularies may differ from the cloud's; they are matched by key.
+
+    Attributes:
+        queries: Query particles, either one table or an old/new pair.
+        removed: Particles whose cell-table rows are excluded from the sums.
+        cell_table: Initialized cell table of the current state.
     """
 
     queries: tuple[Table[ParticleId, Part], ...]
@@ -204,19 +224,20 @@ FUSED_GEOMETRY = lens(lambda inp: inp.cloud, cls=FusedPotentialInput).nest(
 class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
     """Evaluate shared pair terms over a full cell table or local spatial chunks.
 
-    ``pair`` defines the interaction and ``layout`` configures cell storage
-    and traversal. A persistent ``cell_table_lens``
-    enables acceptance-conditional updates for local proposals. Full calls
-    build a cell table and sum its rows in chunks.
+    Full calls build a cell table and sum its rows in chunks.
 
-    ``dtype`` is the precision of pair geometry, kernels and the cell table
-    they read; energies are summed in the wider of it and the inputs'
-    precision. ``float32`` is much faster on GPUs with slow double precision.
-
-    ``max_queries_per_system`` bounds active rows in each old/new local query
-    (asserted). It keeps query-pair storage proportional to the batch size.
-    Without a bound, the total query count is used conservatively. Rigid MCMC
-    supplies the largest motif size automatically.
+    Attributes:
+        pair: Pair interaction to evaluate.
+        layout: Cell storage and traversal configuration.
+        cell_table_lens: Persistent cell table; enables acceptance-conditional
+            updates for local proposals.
+        max_queries_per_system: Bound on active rows in each old/new local query
+            (asserted), keeping query-pair storage proportional to the batch
+            size. Without a bound, the total query count is used conservatively.
+            Rigid MCMC supplies the largest motif size automatically.
+        dtype: Precision of pair geometry, kernels and the cell table they read;
+            energies are summed in the wider of it and the inputs' precision.
+            ``float32`` is much faster on GPUs with slow double precision.
     """
 
     pair: PairTerm[Params, Part, Feat] = field(static=True)
@@ -250,7 +271,9 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
     def _sum_dtype(self, inp: FusedPotentialInput[Params, Part, Feat]) -> jnp.dtype:
         """Wider of the kernel and input precision, in which energies are summed."""
         positions = inp.cloud.particles.data.positions
-        return jnp.result_type(self.dtype, positions, *jax.tree.leaves(inp.parameters))
+        return jnp.result_type(
+            self.dtype, positions.dtype, *jax.tree.leaves(inp.parameters)
+        )
 
     def _energies(
         self,
@@ -259,7 +282,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         keys: CellRows[Feat] | None,
         index: Array,
         mask: View[CandidateBatch[Literal[2]], Array] | None = None,
-    ) -> Array:
+    ) -> units.Energy:
         """Energies of query ``rows`` against ``keys``, or against each other."""
         dtype = self._sum_dtype(inp)
         parameters, systems, rows, keys = astype_floating(
@@ -289,9 +312,19 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
                 ctx.edge_query_table.keys, allow_missing=True
             )
             return query_idx.sum_over(energies.astype(dtype)).data
-        pairs = tree_map(lambda x: x.reshape(*index.shape, *x.shape[1:]), pairs)
-        left = tree_map(lambda x: x[:, None], rows.data)
-        right = tree_map(lambda x: x[index], key_rows.data)
+
+        def to_query_lanes(x: Array) -> Array:
+            return x.reshape(*index.shape, *x.shape[1:])
+
+        def as_column(x: Array) -> Array:
+            return x[:, None]
+
+        def gather(x: Array) -> Array:
+            return x[index]
+
+        pairs = tree_map(to_query_lanes, pairs)
+        left = tree_map(as_column, rows.data)
+        right = tree_map(gather, key_rows.data)
         energies = self.pair.evaluate(parameters, left, right, pairs)
         return energies.astype(dtype).sum(-1)
 
@@ -301,8 +334,8 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         rows: CellRows[Feat],
         keys: CellRows[Feat],
         usable: Array,
-        matrix: Array,
-    ) -> Array:
+        matrix: units.Length,
+    ) -> units.Energy:
         """Minimum-image energies of query rows against a flat batch of keys.
 
         ``usable`` selects pairs, broadcastable to ``(q, k)``; ``matrix`` holds
@@ -338,18 +371,26 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
             for j in range(3)
         ]
         r2 = real[0] * real[0] + real[1] * real[1] + real[2] * real[2]
-        rij = jnp.stack(real, axis=-1)
+        rij = units.stack(real, axis=-1)
         key_inclusion, query_inclusion = Index.match(keys.inclusion, rows.inclusion)
         key_exclusion, query_exclusion = Index.match(keys.exclusion, rows.exclusion)
+
+        def broadcast_keys(x: Array) -> Array:
+            return jnp.broadcast_to(x[None], valid.shape)
+
         pairs = PairBatch(
             rij,
             r2,
-            jax.tree.map(lambda x: jnp.broadcast_to(x[None], valid.shape), keys.system),
+            jax.tree.map(broadcast_keys, keys.system),
             valid,
             key_inclusion[None] == query_inclusion[:, None],
             key_exclusion[None] != query_exclusion[:, None],
         )
-        left = jax.tree.map(lambda x: x[:, None], rows.data)
+
+        def as_column(x: Array) -> Array:
+            return x[:, None]
+
+        left = jax.tree.map(as_column, rows.data)
         energies = self.pair.evaluate(parameters, left, keys.data, pairs)
         return energies.astype(dtype).sum(-1)
 
@@ -360,7 +401,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         keys: CellRows[Feat],
         index: Array,
         usable: Array,
-    ) -> Array:
+    ) -> units.Energy:
         """Minimum-image energies of each query row against its own key slots.
 
         ``index`` and ``usable`` hold each row's key slots and pair mask,
@@ -368,12 +409,22 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         neighbor pipeline, which keeps the evaluation in few fused kernels.
         """
         matrix = inp.cloud.systems[rows.system].cell.vectors
-        gathered = jax.tree.map(lambda x: x[index], keys)
+
+        def gather(x: Array) -> Array:
+            return x[index]
+
+        gathered = jax.tree.map(gather, keys)
 
         def row(
-            query: CellRows[Feat], key: CellRows[Feat], usable: Array, matrix: Array
-        ) -> Array:
-            query = jax.tree.map(lambda x: x[None], query)
+            query: CellRows[Feat],
+            key: CellRows[Feat],
+            usable: Array,
+            matrix: units.Length,
+        ) -> units.Energy:
+            def add_axis(x: Array) -> Array:
+                return x[None]
+
+            query = jax.tree.map(add_axis, query)
             return self._block_energies(inp, query, key, usable[None], matrix[None])[0]
 
         return jax.vmap(row)(rows, gathered, usable, matrix)
@@ -386,7 +437,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         geometry: _QueryGeometry,
         phases: tuple[int, ...],
         dtype: jnp.dtype,
-    ) -> Array:
+    ) -> units.Energy:
         """Environment energies of query rows from the slot blocks near them.
 
         ``excluded`` masks the slots of removed rows, ``(n_slots + 1,)``. Rows
@@ -412,7 +463,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         valid = rows.inclusion.valid_mask
         removed = excluded[: table.sentinel_slot].reshape(n_blocks, size)
         ends = list(accumulate(phases, initial=0))
-        spans = [slice(a, b) for a, b in zip(ends[:-1], ends[1:])]
+        spans = [slice(a, b) for a, b in itertools.pairwise(ends)]
 
         def near(span: slice) -> Array:
             n_rows = span.stop - span.start
@@ -438,32 +489,40 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
                 return mask
             return jnp.any(jax.vmap(row)(jnp.arange(span.start, span.stop)), axis=0)
 
-        def traverse(span: slice, mask: Array) -> Array:
-            sub = jax.tree.map(lambda x: x[span], rows)
+        def traverse(span: slice, mask: Array) -> units.Energy:
+            def in_span(x: Array) -> Array:
+                return x[span]
+
+            sub = jax.tree.map(in_span, rows)
             matrix = geometry.matrix[span]
             blocks = compact_indices(mask, n_batches * batch)
 
-            def evaluate(i: int | Array) -> Array:
+            def evaluate(i: int | Array) -> units.Energy:
                 chunk = jax.lax.dynamic_slice(blocks, (i * batch,), (batch,))
                 present = chunk < n_blocks
                 chunk = jnp.minimum(chunk, n_blocks - 1)
-                keys = jax.tree.map(
-                    lambda x: x.reshape(batch_rows, *x.shape[2:]),
-                    table.block_rows(chunk),
-                )
+
+                def flatten_blocks(x: Array) -> Array:
+                    return x.reshape(batch_rows, *x.shape[2:])
+
+                keys = jax.tree.map(flatten_blocks, table.block_rows(chunk))
                 usable = (present[:, None] & ~removed[chunk]).reshape(1, -1)
                 return self._block_energies(inp, sub, keys, usable, matrix)
 
             total = evaluate(0)
             if n_batches == 1:
                 return total
+
+            def add_batch(i: Array, acc: units.Energy) -> units.Energy:
+                return acc + evaluate(i)
+
             # The loop costs throughput even without iterations.
             return jax.lax.cond(
                 blocks[batch] < n_blocks,
                 lambda: jax.lax.fori_loop(
                     1,
                     (jnp.sum(mask) + batch - 1) // batch,
-                    lambda i, total: total + evaluate(i),
+                    add_batch,
                     total,
                 ),
                 lambda: total,
@@ -472,15 +531,17 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         masks = [near(span) for span in spans]
         actives = [jnp.any(valid[span]) for span in spans]
 
-        def separate() -> Array:
-            return jnp.concatenate(
+        def separate() -> units.Energy:
+            return units.concatenate(
                 [
                     jax.lax.cond(
                         active,
                         lambda span=span, mask=mask: traverse(span, mask),
-                        lambda span=span: jnp.zeros(span.stop - span.start, dtype),
+                        lambda span=span: units.from_dim(
+                            jnp.zeros(span.stop - span.start, dtype), units.ENERGY
+                        ),
                     )
-                    for span, mask, active in zip(spans, masks, actives)
+                    for span, mask, active in zip(spans, masks, actives, strict=True)
                 ]
             )
 
@@ -500,7 +561,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         weights: Array,
         removed: Array,
         phases: tuple[int, ...],
-    ) -> Array:
+    ) -> units.Energy:
         """Culled local evaluation: one traversal per query phase plus mutual pairs.
 
         Query geometry is computed once and shared by all phases; phases
@@ -509,16 +570,18 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         systems = inp.cloud.systems
         cell = systems.data.cell
         cutoff = Table.broadcast_to(self.pair.cutoffs(inp.parameters), systems).data
-        # Absorb roundoff between the bounds and the evaluated distances.
+        # Absorb roundoff between the bounds and the evaluated distances, which
+        # scales with the cutoff and with the cell the fractions live in.
         margin = max(1e-9, 4 * jnp.finfo(self.dtype).eps)
-        limit = cutoff * (1 + margin) + margin
+        widest = units.max(cell.perpendicular_lengths, axis=-1)
+        limit = cutoff * (1 + margin) + margin * widest
         n = rows.frac.shape[0]
         # A single system broadcasts instead of gathering and segment-summing.
         if systems.size == 1:
             geometry = _QueryGeometry(
-                jnp.broadcast_to(cell.vectors, (n, 3, 3)),
-                jnp.broadcast_to(cell.perpendicular_lengths, (n, 3)),
-                jnp.broadcast_to(limit, (n,)),
+                units.apply(jnp.broadcast_to, cell.vectors, (n, 3, 3)),
+                units.apply(jnp.broadcast_to, cell.perpendicular_lengths, (n, 3)),
+                units.apply(jnp.broadcast_to, limit, (n,)),
             )
         else:
             geometry = _QueryGeometry(
@@ -549,7 +612,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         rows: CellRows[Feat],
         slots: Array,
         excluded: Array,
-    ) -> Array:
+    ) -> units.Energy:
         # Excluded slots drop out of the pairs as inactive keys.
         keys = bind(table.rows, lambda r: r.inclusion).apply(
             lambda inclusion: inclusion.apply_mask(~excluded)
@@ -562,7 +625,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
             own = Table(b.query_idx.keys, own)[b.query_idx]
             return jnp.not_equal(*Index.match(b.key_idx, own)) | ~b.is_minimum_image
 
-        def consume(index: Array) -> Array:
+        def consume(index: Array) -> units.Energy:
             if self.layout.max_images_per_pair == 1:
                 own = index == slots[:, None]
                 return self._row_energies(inp, rows, keys, index, ~own)
@@ -601,8 +664,8 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
         excluded: Array,
         weights: Array,
         query_chunk_size: int,
-    ) -> Array:
-        def consume(chunk: tuple[CellRows[Feat], Array, Array]) -> Array:
+    ) -> units.Energy:
+        def consume(chunk: tuple[CellRows[Feat], Array, Array]) -> units.Energy:
             rows, slots, weights = chunk
             energies = self._sum_keys(inp, table, rows, slots, excluded)
             systems = inp.cloud.systems
@@ -626,13 +689,17 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
             active=lambda chunk: jnp.any(chunk[0].inclusion.valid_mask),
         )
 
-    def _full(self, inp: FusedFullInput[Params, Part, Feat]) -> Array:
+    def _full(self, inp: FusedFullInput[Params, Part, Feat]) -> units.Energy:
         table = self.build_cell_list_cache(inp.parameters, inp.cloud)
         n = table.sentinel_slot
+
+        def drop_sentinel(x: Array) -> Array:
+            return x[:n]
+
         return self._sum_environment(
             inp,
             table,
-            jax.tree.map(lambda x: x[:n], table.rows),
+            jax.tree.map(drop_sentinel, table.rows),
             jnp.arange(n),
             jnp.zeros(n + 1, bool),
             jnp.full(n, 0.5),
@@ -642,7 +709,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
     def _local(
         self,
         inp: FusedLocalInput[Params, Part, Feat],
-    ) -> tuple[Array, CellRows[Feat], Array]:
+    ) -> tuple[units.Energy, CellRows[Feat], Array]:
         table = inp.cell_table
         queries = inp.queries
         parts = [
@@ -714,7 +781,7 @@ class FusedNeighborEnergy[State, Params, Part: NeighborListPoints, Feat]:
     def __call__(
         self,
         inp: FusedPotentialInput[Params, Part, Feat],
-    ) -> WithPatch[Table[SystemId, Energy], Patch[State]]:
+    ) -> WithPatch[Table[SystemId, units.Energy], Patch[State]]:
         keys = inp.cloud.systems.keys
         if isinstance(inp, FusedFullInput):
             return WithPatch(Table(keys, self._full(inp)), IdPatch[State]())
@@ -748,6 +815,15 @@ class FusedInputConstructor[
     With a probe, restrict to its incident pairs against an initialized cell
     table and let ``LocalSumComposer`` handle old/new weights and the cached
     total. ``old_input`` selects the current state in either case.
+
+    Attributes:
+        particles: View of the particle table.
+        systems: View of the system table with cells.
+        parameter_view: View of the pair-term parameters.
+        pair: Pair interaction to evaluate.
+        probe: Returns the particles a patch changes; ``None`` evaluates the
+            patched state in full.
+        cell_table: View of the initialized cell table for local inputs.
     """
 
     particles: View[State, Table[ParticleId, P]] = field(static=True)
@@ -777,8 +853,8 @@ class FusedInputConstructor[
         update = self.probe(state, patch)
         old = particles.subset(update.indices)
         # Padded proposal targets are inactive regardless of their payload.
-        data = lens(lambda p: p.inclusion, cls=type(update.data)).apply(
-            update.data, lambda index: index.apply_mask(update.indices.valid_mask)
+        data = bind(update.data, lambda p: p.inclusion).apply(
+            lambda index: index.apply_mask(update.indices.valid_mask)
         )
         new = Table(old.keys, data, _cls=old.cls)
         return FusedLocalInput(
@@ -895,7 +971,14 @@ def _gpu_query_chunk_size(layout: CellListCacheParameters, particle_count: int) 
 
 @dataclass
 class FusedPotentialCache[Feat]:
-    """Persistent neighbor table, combined energy, layout and kernel precision."""
+    """Persistent neighbor table, combined energy, layout and kernel precision.
+
+    Attributes:
+        table: Cell table of the current state.
+        energy: Compensated cached energy output.
+        layout: Cell storage and traversal configuration.
+        dtype: Kernel precision of the fused evaluator.
+    """
 
     table: CellListCache[Feat]
     energy: KahanSummand[PotentialOut[EmptyType, EmptyType]]
@@ -934,14 +1017,18 @@ class FusedPotentialCache[Feat]:
         )
         energy = KahanSummand.init(
             PotentialOut(
-                cloud.systems.set_data(jnp.zeros(cloud.systems.size)), EMPTY, EMPTY
+                cloud.systems.set_data(
+                    units.from_dim(jnp.zeros(cloud.systems.size), units.ENERGY)
+                ),
+                EMPTY,
+                EMPTY,
             )
         )
         return FusedPotentialCache(table, energy, layout, dtype=dtype)
 
 
 def _check_pair_neighborlist(
-    neighbors: NeighborList[Literal[2]], cutoffs: Table[SystemId, Array]
+    neighbors: NeighborList[Literal[2]], cutoffs: Table[SystemId, units.Length]
 ) -> None:
     """Check the radius-graph semantics required when replacing a traversal."""
     if type(neighbors) is AdaptiveNeighborList:

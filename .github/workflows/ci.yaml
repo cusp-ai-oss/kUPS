@@ -56,6 +56,18 @@ jobs:
         run: rm .testmondata & uv run --no-default-groups --group dev -p ${{ matrix.python-version }} --resolution ${{ matrix.resolution }} -U pytest --testmon
         env:
           JAX_PLATFORMS: cpu
+      # The automated review reads which changed lines no test ran.
+      - name: Coverage report for the review
+        id: coverage
+        if: always() && github.event_name == 'pull_request' && matrix.python-version == '3.12' && matrix.resolution == 'highest'
+        run: uv run --no-default-groups --group dev -p 3.12 coverage json -o coverage.json
+        continue-on-error: true
+      - if: steps.coverage.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage.json
+          retention-days: 14
       - id: testmon-cache-save
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -64,7 +76,7 @@ jobs:
           key: testmon-${{ steps.get-main-hash.outputs.main_hash }}-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.resolution }}
       - name: Reset an oversized JAX cache
         if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: if [ "$(du -sm /tmp/jax_cache | cut -f1)" -gt 1000 ]; then rm -rf /tmp/jax_cache/*; fi
+        run: if [ "$(du -sm /tmp/jax_cache | cut -f1)" -gt 1000 ]; then find /tmp/jax_cache -mindepth 1 -delete; fi
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

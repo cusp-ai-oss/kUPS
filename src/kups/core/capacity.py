@@ -32,7 +32,7 @@ from jax import Array
 
 from kups.core.assertion import Fix, runtime_assert
 from kups.core.lens import Lens, bind
-from kups.core.utils.jax import dataclass, field, tree_map
+from kups.core.utils.jax import dataclass, field, is_traced, tree_map
 from kups.core.utils.math import next_higher_power
 
 
@@ -122,13 +122,16 @@ class FixedCapacity[Value]:
         runtime_assert(
             (required_capacity <= size).all(),
             f"Insufficient capacity: {{affected}} > {self.size}.{f'\n{self.error_msg}' if self.error_msg else ''}",
-            fmt_args=dict(affected=max_fn(required_capacity)),
+            fmt_args={"affected": max_fn(required_capacity)},
             exception_type=CapacityError,
         )
         return self
 
     def multiply(self, factor: int) -> FixedCapacity[Value]:
-        return FixedCapacity(tree_map(lambda x: x * factor, self.size), self.error_msg)
+        def scale(x: int) -> int:
+            return x * factor
+
+        return FixedCapacity(tree_map(scale, self.size), self.error_msg)
 
 
 @dataclass
@@ -221,12 +224,12 @@ class LensCapacity[State, Value]:
         runtime_assert(
             (required_capacity <= size).all(),
             f"Insufficient capacity: {{affected}} > {self.size}.",
-            fmt_args=dict(affected=max_fn(required_capacity)),
+            fmt_args={"affected": max_fn(required_capacity)},
             exception_type=CapacityError,
             fix_fn=LensCapacityFix(self.size_lens),
             fix_args=new_capacity,
         )
-        if isinstance(new_capacity, jax.core.Tracer):
+        if is_traced(new_capacity):
             return self
         new_size = jax.tree.unflatten(
             tree_def, max_fn(new_capacity).astype(int).tolist()
@@ -274,7 +277,11 @@ class MultipliedCapacity[Value]:
     @property
     def size(self) -> Value:
         """Effective capacity: each element of base_capacity.size * factor."""
-        return tree_map(lambda x: x * self.factor, self.base_capacity.size)
+
+        def scale(x: int) -> int:
+            return x * self.factor
+
+        return tree_map(scale, self.base_capacity.size)
 
     def generate_assertion(self, required_capacity: Array) -> Capacity[Value]:
         """Generate assertion by delegating to base with scaled requirement."""

@@ -6,25 +6,39 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
 
 import ase
 import jax.numpy as jnp
-import optax
 from jax import Array
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from kups.application.utils.data import Scalar
 from kups.application.utils.particles import (
     Particles,
     default_exclusion,
     particles_from_ase,
 )
-from kups.core.cell import AnyPeriodicity, Cell, DeformedFrame, MatrixLogFrame
+from kups.core import units
+from kups.core.cell import (
+    AnyPeriodicity,
+    Cell,
+    DeformedFrame,
+    MatrixLogFrame,
+    zero_gradient_cell,
+)
 from kups.core.data import Table
 from kups.core.data.index import Index
+from kups.core.geometry import (
+    PositionsAndCell,
+    PositionsAndCellIndex,
+    PositionsAndCellTree,
+)
 from kups.core.lens import bind
 from kups.core.neighborlist import UniversalNeighborlistParameters
-from kups.core.typing import ExclusionId, ParticleId, SystemId
-from kups.core.utils.jax import dataclass, field, tree_zeros_like
+from kups.core.typing import ExclusionId, IsState, ParticleId, SystemId
+from kups.core.units import catalog as u
+from kups.core.utils.jax import dataclass, field
 from kups.relaxation.config import TransformationConfig
 
 
@@ -40,49 +54,92 @@ class RelaxParticles(Particles):
             relaxation filter's output), shape ``(n_atoms, 3)``: ``∂E/∂q`` under
             ``cell_filter`` (reference-cartesian) or ``∂E/∂r`` under
             ``positions_only``. The force source and ASE-fmax convergence quantity.
+        exclusion: Exclusion group of each particle; defaults to one group per
+            particle.
     """
 
-    position_gradients: Array
-    exclusion: Index[ExclusionId] = field(default=None, kw_only=True)  # type: ignore
+    position_gradients: units.Force
+    # pyrefly: ignore[bad-assignment]
+    exclusion: Index[ExclusionId] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.exclusion is None:
             object.__setattr__(self, "exclusion", default_exclusion(len(self.charges)))
 
     @property
-    def forces(self) -> Array:
+    def forces(self) -> units.Force:
         """Atomic forces, the negative position gradient."""
         return -self.position_gradients
 
 
 @dataclass
 class RelaxSystems:
-    """System-level data for structure relaxation."""
+    """System-level data for structure relaxation.
+
+    Attributes:
+        cell: Cell geometry, one row per system.
+        cell_gradients: Optimizer cell-DOF gradient ``∂E/∂u_cell`` (the
+            relaxation filter's output), stored on :attr:`cell`'s frame (the
+            matrix-log deformation under ``cell_filter``). The ASE-fmax
+            convergence quantity for the cell; the atoms-ride-the-cell coupling
+            is already folded in by the filter pullback.
+        potential_energy: Potential energy per system, shape ``(n_systems,)``.
+    """
 
     cell: Cell[AnyPeriodicity]
-    """Cell geometry, batched with shape (1,)."""
     cell_gradients: Cell[AnyPeriodicity]
-    """Optimizer cell-DOF gradient ``∂E/∂u_cell`` (the relaxation filter's output),
-    stored on :attr:`cell`'s frame (the matrix-log deformation under
-    ``cell_filter``). The ASE-fmax convergence quantity for the cell; the
-    atoms-ride-the-cell coupling is already folded in by the filter pullback."""
-    potential_energy: Array
-    """Potential energy per system, shape (1,)."""
+    potential_energy: units.Energy
 
 
 @dataclass
-class RelaxState:
+class RelaxState[OptState]:
     """Force-field-agnostic relaxation state.
 
     The potential is built with its parameters at construction time (via the
     adapters' ``parameters=``), so no force-field field lives on the state.
+
+    Attributes:
+        particles: Per-particle positions and position gradients.
+        systems: Per-system cell, cell gradients, and energy.
+        neighborlist_params: Capacity hints for the neighbor list.
+        opt_state: Optimizer state.
+        step: Optimizer step counter, shape ``(1,)``.
     """
 
     particles: Table[ParticleId, RelaxParticles]
     systems: Table[SystemId, RelaxSystems]
     neighborlist_params: UniversalNeighborlistParameters
-    opt_state: optax.OptState
+    opt_state: OptState
     step: Array
+
+
+type HasRelaxData = IsState[RelaxParticles, RelaxSystems]
+
+
+def relax_parameters(
+    particles: Table[ParticleId, RelaxParticles],
+    systems: Table[SystemId, RelaxSystems],
+) -> PositionsAndCell[units.Length]:
+    """Raw ``(positions, cell)``, shaped like the optimizer DOFs."""
+    return PositionsAndCellTree(
+        particles.map_data(lambda p: p.positions), systems.map_data(lambda s: s.cell)
+    )
+
+
+def relax_index_prefix(
+    particles: Table[ParticleId, RelaxParticles],
+    systems: Table[SystemId, RelaxSystems],
+) -> PositionsAndCellIndex:
+    """Index prefix mapping every DOF to its system (per-particle and per-cell)."""
+    return PositionsAndCellIndex(particles.data.system, systems.index)
+
+
+def relax_gradients(state: HasRelaxData) -> PositionsAndCell[units.Force]:
+    """The cached DOF gradients ``∂E/∂u`` held in a relaxation state."""
+    return PositionsAndCellTree(
+        state.particles.map_data(lambda p: p.position_gradients),
+        state.systems.map_data(lambda s: s.cell_gradients),
+    )
 
 
 class RelaxRunConfig(BaseModel):
@@ -91,15 +148,117 @@ class RelaxRunConfig(BaseModel):
     out_file: str | Path
     """Path to the HDF5 output file."""
     max_steps: int
-    """Maximum number of optimisation steps."""
+    """Maximum number of optimisation steps per structure."""
     seed: int | None
     """Random seed. None for time-based."""
-    force_tolerance: float
-    """Convergence threshold for max atomic force (eV/Å)."""
+    force_tolerance: Annotated[units.Force, Scalar]
+    """Convergence threshold for max atomic force."""
     optimizer: TransformationConfig
-    """List of Optax transform specifications passed to `make_optimizer`."""
+    """List of Optax transform specifications passed to `make_optimizer`.
+
+    Their settings are bare numbers in the base units (Å, eV), e.g.
+    ``max_step_size`` in Å, since the optimizer runs on magnitudes.
+    """
     optimize_cell: bool
     """Whether to also relax lattice vectors."""
+    batch_size: int | None = Field(default=None, gt=0)
+    """Structures relaxed at once; further ones wait for a free slot. None relaxes all at once."""
+
+
+def relax_systems(cell: Cell[AnyPeriodicity], n_atoms: Array) -> RelaxSystems:
+    """System rows with zeroed caches and cells in the log-deformation frame.
+
+    ``cell_factor = n_atoms × 1 Å`` is ASE's ``exp_cell_factor``: it balances the
+    extensive cell virial against the per-atom forces in the joint optimiser,
+    and the length makes the cell gradient a force, as ASE treats it. Empty
+    systems get factor 1 Å, since a zero factor makes the cell NaN.
+
+    Args:
+        cell: Cells with a plain frame, one per system; an unbatched cell gains
+            a leading axis.
+        n_atoms: Atom count per system, shape ``(n_systems,)``.
+    """
+    if cell.vectors.ndim == 2:
+        cell = cell[None]
+    cell_factor = jnp.maximum(n_atoms, 1) * u.angstrom
+    cell = bind(cell, lambda x: x.frame).apply(
+        lambda f: DeformedFrame.from_frame(
+            f, cell_factor=cell_factor, deformation=MatrixLogFrame
+        )
+    )
+    return RelaxSystems(
+        cell=cell,
+        cell_gradients=zero_gradient_cell(cell),
+        potential_energy=units.zeros(
+            cell.vectors.shape[0], u.eV, dtype=cell.vectors.dtype
+        ),
+    )
+
+
+def relax_particles(
+    particles: Particles,
+    *,
+    position_gradients: units.Force | None = None,
+    exclusion: Index[ExclusionId] | None = None,
+) -> RelaxParticles:
+    """Relaxation particle rows from plain particles, gradients zeroed by default."""
+    return RelaxParticles(
+        positions=particles.positions,
+        masses=particles.masses,
+        atomic_numbers=particles.atomic_numbers,
+        charges=particles.charges,
+        labels=particles.labels,
+        system=particles.system,
+        position_gradients=(
+            units.zeros(
+                particles.positions.shape,
+                u.eV / u.angstrom,
+                dtype=particles.positions.dtype,
+            )
+            if position_gradients is None
+            else position_gradients
+        ),
+        exclusion=(
+            default_exclusion(len(particles.positions))
+            if exclusion is None
+            else exclusion
+        ),
+    )
+
+
+def relax_state_from_particles_and_cell(
+    particles: Table[ParticleId, Particles], cell: Cell[AnyPeriodicity]
+) -> tuple[Table[ParticleId, RelaxParticles], Table[SystemId, RelaxSystems]]:
+    """Build relaxation particle and system tables from plain particles and a cell.
+
+    Args:
+        particles: Particles of one or more systems. Keys are preserved;
+            out-of-bounds system references denote padding.
+        cell: Their cells in system-key order, unbatched for a single system.
+
+    Returns:
+        Tuple of ``(particles, systems)`` ready for relaxation propagators.
+
+    Raises:
+        ValueError: If the system index does not have one entry per particle,
+            or ``cell`` does not hold one cell per system.
+    """
+    system = particles.data.system
+    if system.shape != (len(particles),):
+        raise ValueError("Expected one system reference per particle.")
+    expected_shape = (system.num_labels, 3, 3)
+    if cell.vectors.shape != expected_shape and not (
+        system.num_labels == 1 and cell.vectors.shape == (3, 3)
+    ):
+        raise ValueError(
+            f"Expected cell vectors with shape {expected_shape}, "
+            f"got {cell.vectors.shape}."
+        )
+    n_atoms = system.counts.data.astype(particles.data.positions.dtype)
+    return (
+        particles.map_data(relax_particles),
+        Table(system.keys, relax_systems(cell, n_atoms), _cls=SystemId),
+    )
 
 
 def relax_state_from_ase(
@@ -115,33 +274,4 @@ def relax_state_from_ase(
         Tuple of ``(particles, systems)`` ready for relaxation propagators.
     """
     p, cell, _ = particles_from_ase(atoms)
-    particles = p.set_data(
-        RelaxParticles(
-            positions=p.data.positions,
-            masses=p.data.masses,
-            atomic_numbers=p.data.atomic_numbers,
-            charges=p.data.charges,
-            labels=p.data.labels,
-            system=p.data.system,
-            position_gradients=jnp.zeros_like(p.data.positions),
-        ),
-    )
-    # cell_factor = per-system atom count (ASE's exp_cell_factor) balances the
-    # extensive cell-virial gradient against the per-atom forces in the joint
-    # optimiser. bincount over the system index gives one count per system.
-    n_systems = p.data.system.num_labels
-    cell_factor = p.data.system.counts.data.astype(p.data.positions.dtype)
-    cell = bind(cell[None], lambda x: x.frame).apply(
-        lambda f: DeformedFrame.from_frame(
-            f, cell_factor=cell_factor, deformation=MatrixLogFrame
-        )
-    )
-    systems = Table.arange(
-        RelaxSystems(
-            cell=cell,
-            cell_gradients=tree_zeros_like(cell),
-            potential_energy=jnp.zeros(n_systems),
-        ),
-        label=SystemId,
-    )
-    return particles, systems
+    return relax_state_from_particles_and_cell(p, cell)

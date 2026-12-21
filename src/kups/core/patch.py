@@ -19,7 +19,8 @@ integrate with JAX transformations while maintaining runtime validation.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Generic, Protocol, Self, TypeVar
+from collections.abc import Callable
+from typing import Any, Generic, Protocol, Self, TypeVar
 
 import jax
 from jax import Array
@@ -107,11 +108,13 @@ class IndexLensPatch[State, T](Patch[State]):
     lens: Lens[State, T] = field(static=True)
 
     def __call__(self, state: State, accept: Accept) -> State:
-        def inner(idx: Any, new_val: Any, old_val: Any) -> Any:
+        def inner(idx: Any, new_val: Any, old_val: Any) -> Any:  # noqa: ANN401
             assert isinstance(idx, Index), "mask_idx must be an Index"
-            return tree_map(
-                lambda a, b: where_broadcast_last(accept[idx], a, b), new_val, old_val
-            )
+
+            def select(a: Array, b: Array) -> Array:
+                return where_broadcast_last(accept[idx], a, b)
+
+            return tree_map(select, new_val, old_val)
 
         result = jax.tree.map(
             inner,
@@ -125,7 +128,12 @@ class IndexLensPatch[State, T](Patch[State]):
 
 @dataclass
 class ComposedPatch[State](Patch[State]):
-    """A patch that composes multiple patches together by applying them in sequence."""
+    """A patch that composes multiple patches together by applying them in sequence.
+
+    Attributes:
+        patches: Patches applied in order with the same acceptance mask; at
+            least one.
+    """
 
     patches: tuple[Patch[State], ...]
 

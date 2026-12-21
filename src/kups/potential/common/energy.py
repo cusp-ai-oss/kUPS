@@ -25,12 +25,12 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from kups.core import units
 from kups.core.data import Table
 from kups.core.lens import Lens, View
 from kups.core.patch import ComposedPatch, IdPatch, IndexLensPatch, Patch, WithPatch
 from kups.core.potential import (
     CompensatedPotentialResult,
-    Energy,
     Potential,
     PotentialOut,
     PotentialResult,
@@ -123,8 +123,12 @@ class InputConstructor[State, Input, StatePatch: Patch[Any]](Protocol):
 class LocalSumComposer[State, Input, StatePatch: Patch[Any]]:
     """Shared full/old/new plan for local energies, regardless of representation.
 
-    ``difference`` can combine previous and proposed inputs into one input
-    whose energy is proposed minus previous, sharing a single evaluator call.
+    Attributes:
+        constructor: Builds the full input, or the previous or proposed input
+            affected by a patch.
+        difference: Combines previous and proposed inputs into one input whose
+            energy is proposed minus previous, sharing a single evaluator call;
+            ``None`` evaluates both separately.
     """
 
     constructor: InputConstructor[State, Input, StatePatch] = field(static=True)
@@ -150,7 +154,11 @@ class LocalSumComposer[State, Input, StatePatch: Patch[Any]]:
 
 @dataclass
 class FullSumComposer[State, Input, StatePatch: Patch[Any]]:
-    """Construct one full input for the proposed state."""
+    """Construct one full input for the proposed state.
+
+    Attributes:
+        constructor: Builds the full input from the state and optional patch.
+    """
 
     constructor: InputConstructor[State, Input, StatePatch] = field(static=True)
 
@@ -174,8 +182,8 @@ class IdentityComposer[Input](SumComposer[Input, Input, Patch[Any]]):
 # We need this union since while IdPatch is assignable to Patch[State], pyright does not
 # correctly infer this when provided as a generic argument.
 type EnergyAndCachePatch[State] = (
-    WithPatch[Table[SystemId, Energy], Patch[State]]
-    | WithPatch[Table[SystemId, Energy], IdPatch[State]]
+    WithPatch[Table[SystemId, units.Energy], Patch[State]]
+    | WithPatch[Table[SystemId, units.Energy], IdPatch[State]]
 )
 
 
@@ -209,20 +217,17 @@ class PotentialFromEnergy[
 ]:
     """Converts energy functions to full potentials with gradients and Hessians.
 
-    The core building block for all potential implementations. Takes a simple
-    energy function and automatically adds:
+    Wraps an energy function with incremental updates via
+    [SumComposer][kups.potential.common.energy.SumComposer], gradients of the
+    total energy by autodiff, Hessian rows by forward-on-backward
+    differentiation, and optional caching with state patches.
 
-    1. Incremental updates via [SumComposer][kups.potential.common.energy.SumComposer]
-    2. Gradients via automatic differentiation
-    3. Hessians via forward-on-backward differentiation
-    4. Caching and state patches
-
-    Type Parameters:
-        State: Simulation state type
-        Input: Energy function input type
-        Gradients: Gradient structure type
-        Hessians: Hessian structure type
-        StatePatch: Patch type for state updates
+    Hessian indices have shape `(num_calls, 2, num_entries_per_call)`, holding
+    row and column indices per vectorized call. One call may cover rows of
+    different systems, but each call must contain a single row per system;
+    mixing rows of one system in a call differentiates their summed gradient.
+    For two systems of 3 particles (0-2 and 6-8), the first call is
+    ``[[0, 0, 0, 6, 6, 6], [0, 1, 2, 6, 7, 8]]``.
 
     Attributes:
         energy_fn: Energy function to wrap
@@ -232,46 +237,6 @@ class PotentialFromEnergy[
         hessian_idx_view: Extracts Hessian row/column indices from state
         cache_lens: Lens to cached potential output (optional)
         patch_idx_view: Index structure for cache updates (optional)
-
-    Gradients are computed of total energy with respect to tensors specified by
-    `gradient_lens`. Hessians are computed row-by-row via forward-on-backward mode,
-    with indices specified by `hessian_idx_view`.
-
-    Hessian indices have shape `(num_calls, 2, num_entries_per_call)`:
-    - First dimension: vectorized over (parallel rows)
-    - Second dimension: [row_indices, column_indices]
-
-    Example - Computing 3×3 Hessian for first 3 particles:
-    ```python
-    hessian_indices = [
-        [[0, 0, 0], [0, 1, 2]],  # ∂²E/∂x₀∂(x₀,x₁,x₂)
-        [[1, 1, 1], [0, 1, 2]],  # ∂²E/∂x₁∂(x₀,x₁,x₂)
-        [[2, 2, 2], [0, 1, 2]],  # ∂²E/∂x₂∂(x₀,x₁,x₂)
-    ]
-    ```
-
-    For batched systems, parallelize over both batches and rows:
-    ```python
-    # Two systems with 3 particles each (particles 0-2 and 6-8)
-    hessian_indices = [
-        [[0, 0, 0, 6, 6, 6], [0, 1, 2, 6, 7, 8]],  # Rows 0 and 0
-        [[1, 1, 1, 7, 7, 7], [0, 1, 2, 6, 7, 8]],  # Rows 1 and 1
-        [[2, 2, 2, 8, 8, 8], [0, 1, 2, 6, 7, 8]],  # Rows 2 and 2
-    ]
-    ```
-
-    Warning - Potentially incorrect parallelization example:
-    ```python
-    # WRONG: This computes d(df/dx₀ + df/dx₁)/dx instead of separate Hessian rows
-    hessian_indices = [
-        [[0, 0, 0, 1, 1, 1], [0, 1, 2, 0, 1, 2]],
-    ]
-    # Gives: d(df/dx₀ + df/dx₁)/dx₀, d(df/dx₀ + df/dx₁)/dx₁, d(df/dx₀ + df/dx₁)/dx₂
-    # Expected: d²f/dx₀², d²f/dx₀dx₁, d²f/dx₀dx₂, d²f/dx₁², d²f/dx₁dx₂, d²f/dx₂²
-    ```
-
-    Each vectorized call must compute independent Hessian rows. Mixing rows
-    from different particles in the same call causes gradient interference.
     """
 
     energy_fn: EnergyFunction[State, Input] = field(static=True)
@@ -343,8 +308,9 @@ class PotentialFromEnergy[
                 patches.append(energy_result.patch)
                 continue
             h_inp = self.hessian_lens.get(g_inp)
-            h_tree = tree_structure(h_inp)
-            h_inp_list = h_tree.flatten_up_to(h_inp)
+            # One entry per differentiated array; a quantity is a single entry.
+            q_tree = tree_structure(h_inp, is_leaf=units.is_leaf)
+            h_inp_list = q_tree.flatten_up_to(h_inp)
 
             # We need two nested functions here, the outer one is for Hessians
             # which must be a subset of the gradients.
@@ -355,18 +321,24 @@ class PotentialFromEnergy[
                 # The inner function is for computing the potential and gradients.
                 def _potential(
                     g_inp: Gradients,
-                ) -> tuple[Table[SystemId, Energy], EnergyAndCachePatch[State]]:
+                ) -> tuple[Table[SystemId, units.Energy], EnergyAndCachePatch[State]]:
                     patched_input = self.gradient_lens.set(inp, g_inp)
                     energy_out = self.energy_fn(patched_input)
                     return energy_out.data, energy_out
 
-                h_inp = h_tree.unflatten(h_inp_list)
+                h_inp = q_tree.unflatten(h_inp_list)
                 patched_g_inp = self.hessian_lens.set(g_inp, h_inp)
-                energies, vjp_fn, energy_result = jax.vjp(
+                energies, vjp_fn, energy_result = units.vjp(
                     _potential, patched_g_inp, has_aux=True
                 )
-                gradients = vjp_fn(jax.tree.map(jnp.ones_like, energies))[0]
-                flat_out = h_tree.flatten_up_to(self.hessian_lens.get(gradients))
+
+                def plain_ones(e: units.Energy) -> Array:
+                    return jnp.ones(e.shape, e.dtype)
+
+                # A plain seed pulls back dim(E)/dim(x).
+                seed = units.tree_map(plain_ones, energies)
+                gradients = vjp_fn(seed)[0]
+                flat_out = q_tree.flatten_up_to(self.hessian_lens.get(gradients))
                 return flat_out, (gradients, energy_result)
 
             # Energy and gradients computation + Hessian linearization
@@ -374,27 +346,28 @@ class PotentialFromEnergy[
                 _potential_and_grad, h_inp_list, has_aux=True
             )
 
-            # Hessian computation
+            # Hessian computation: a tangent of one unit of x at entry a gives the
+            # gradient's change per unit of x, so each block has dim(E)/dim(x)^2.
             h_vals: list[Array] = []
-            for i, idx in enumerate(h_tree.flatten_up_to(h_idx)):
+            for i, (x, pairs) in enumerate(
+                zip(h_inp_list, q_tree.flatten_up_to(h_idx), strict=True)
+            ):
+                ids = jnp.arange(x.size)
+                step = units.ones_like(x)
 
                 @jax.vmap
                 def hessian_vec_fn(idx: Array) -> Array:
                     a, b = idx
-                    tangent = list(map(jnp.zeros_like, h_inp_list))
-                    # Set a 1 to the specific element in the flattened input
-                    tangent[i] = (
-                        tangent[i]
-                        .ravel()
-                        .at[a]
-                        .set(1, mode="drop")
-                        .reshape(tangent[i].shape)
-                    )
-                    out = hessian_row_fn(tangent)[i]
-                    return out.ravel().at[b].get(mode="fill", fill_value=0)
+                    tangent = list(map(units.zeros_like, h_inp_list))
+                    hit = jnp.isin(ids, a).reshape(x.shape)
+                    tangent[i] = units.where(hit, step, tangent[i])
+                    lead = (-1, *(1,) * b.ndim)
+                    col = (hessian_row_fn(tangent)[i] / step).reshape(lead)
+                    pick = ids.reshape(lead) == b
+                    return units.sum(units.where(pick, col, units.zeros_like(col)), 0)
 
-                h_vals.append(hessian_vec_fn(idx))
-            hessians = h_tree.unflatten(h_vals)
+                h_vals.append(hessian_vec_fn(pairs))
+            hessians = q_tree.unflatten(h_vals)
 
             # Output
             out = PotentialOut(energy_result.data, gradients, hessians)

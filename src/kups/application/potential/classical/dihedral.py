@@ -16,10 +16,16 @@ updates with constant parameters, the cache is read from a conventional
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index
+from kups.core.geometry import (
+    Geometry,
+    PositionsAndCell,
+    position_and_cell_idx_view,
+)
 from kups.core.lens import Lens, const_lens
 from kups.core.patch import Patch, Probe
 from kups.core.potential import (
@@ -29,17 +35,18 @@ from kups.core.potential import (
     PotentialOut,
     empty_patch_idx_view,
 )
-from kups.core.typing import HasCache, HasCell, IsState, MaybeCached, ParticleId
+from kups.core.typing import (
+    HasCache,
+    HasCell,
+    IsState,
+    MaybeCached,
+    ParticleId,
+)
 from kups.core.utils.kahan import KahanSummand
 from kups.potential.classical.dihedral import (
     DihedralParameters,
     IsBondedParticles,
     make_dihedral_potential,
-)
-from kups.potential.common.geometry import (
-    Geometry,
-    PositionsAndCell,
-    position_and_cell_idx_view,
 )
 from kups.potential.common.graph import GRAPH_GEOMETRY, IsGraphProbe
 
@@ -83,8 +90,8 @@ def make_dihedral_from_state[State](
     probe: None = None,
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -111,15 +118,15 @@ def make_dihedral_from_state[State, P: Patch[Any]](
         IsDihedralState[
             HasCache[
                 DihedralParameters,
-                KahanSummand[PotentialOut[PositionsAndCell, EmptyType]],
+                KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]],
             ]
         ],
     ],
     probe: Probe[State, P, IsGraphProbe[IsBondedParticles, Literal[4]]],
     *,
     parameters: None = None,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
 @overload
@@ -138,8 +145,8 @@ def make_dihedral_from_state[State](
     probe: None = None,
     *,
     parameters: DihedralParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, Patch[Any]]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, Patch[Any]]: ...
 
 
 @overload
@@ -160,22 +167,22 @@ def make_dihedral_from_state[State, P: Patch[Any]](
     state: Lens[
         State,
         IsCachedDihedralGraphState[
-            KahanSummand[PotentialOut[PositionsAndCell, EmptyType]]
+            KahanSummand[PotentialOut[PositionsAndCell[units.Force], EmptyType]]
         ],
     ],
     probe: Probe[State, P, IsGraphProbe[IsBondedParticles, Literal[4]]],
     *,
     parameters: DihedralParameters,
-    gradient: Lens[Geometry, PositionsAndCell],
-) -> Potential[State, PositionsAndCell, EmptyType, P]: ...
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]],
+) -> Potential[State, PositionsAndCell[units.Force], EmptyType, P]: ...
 
 
-def make_dihedral_from_state(
-    state: Any,
+def make_dihedral_from_state[State](
+    state: Lens[State, IsDihedralGraphState],
     probe: Any = None,
     *,
     parameters: DihedralParameters | None = None,
-    gradient: Lens[Geometry, PositionsAndCell] | None = None,
+    gradient: Lens[Geometry, PositionsAndCell[units.Length]] | None = None,
 ) -> Any:
     """Create a dihedral potential from a typed state, optionally with incremental updates.
 
@@ -201,10 +208,12 @@ def make_dihedral_from_state(
     if gradient is not None:
         gradient_lens = GRAPH_GEOMETRY.nest(gradient)
         patch_idx_view = position_and_cell_idx_view
+    param_state = cast(Lens[State, IsDihedralState[Any]], state)
+    cache_state = cast(Lens[State, IsCachedDihedralGraphState[Any]], state)
     if parameters is not None:
         param_view = const_lens(parameters)
     else:
-        param_view = state.focus(
+        param_view = param_state.focus(
             lambda x: (
                 x.dihedral_parameters.data
                 if isinstance(x.dihedral_parameters, HasCache)
@@ -214,10 +223,10 @@ def make_dihedral_from_state(
     cache_view = None
     if probe is not None:
         if parameters is None:
-            param_view = state.focus(lambda x: x.dihedral_parameters.data)
-            cache_view = state.focus(lambda x: x.dihedral_parameters.cache)
+            param_view = param_state.focus(lambda x: x.dihedral_parameters.data)
+            cache_view = param_state.focus(lambda x: x.dihedral_parameters.cache)
         else:
-            cache_view = state.focus(lambda x: x.dihedral_cache)
+            cache_view = cache_state.focus(lambda x: x.dihedral_cache)
         patch_idx_view = patch_idx_view or empty_patch_idx_view
     return make_dihedral_potential(
         state.focus(lambda x: x.particles),

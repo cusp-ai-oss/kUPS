@@ -41,9 +41,11 @@ from kups.application.simulations.potentials import (
     TojaxPotentialConfig,
     UmaConfig,
 )
+from kups.application.utils.propagate import make_cycle_function
 from kups.core.data import Table
 from kups.core.lens import identity_lens
 from kups.core.neighborlist import UniversalNeighborlistParameters
+from kups.core.propagator import propagate_and_fix
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import key_chain
 
@@ -69,11 +71,13 @@ class Config(BaseModel):
 
 def run(config: Config) -> None:
     """Run a molecular-dynamics simulation for the configured force field."""
-    seed = config.run.seed or time.time_ns()
+    seed = time.time_ns() if config.run.seed is None else config.run.seed
     chain = key_chain(jax.random.key(seed))
     state_lens = identity_lens(MdState)
     potential, cutoff = config.potential.build(state_lens, POSITIONS_AND_CELL)
-    propagator = make_md_propagator(state_lens, config.md.integrator, potential)
+    evaluate_forces, propagator = make_md_propagator(
+        state_lens, config.md.integrator, potential
+    )
 
     all_particles: list[Table[ParticleId, MDParticles]] = []
     all_systems: list[Table[SystemId, MDSystems]] = []
@@ -96,6 +100,7 @@ def run(config: Config) -> None:
         neighborlist_params=neighborlist_params,
         step=jnp.array([0]),
     )
+    state = propagate_and_fix(make_cycle_function(evaluate_forces), next(chain), state)
     run_md(next(chain), propagator, state, config.run)
 
 
@@ -103,7 +108,7 @@ def main() -> None:
     """CLI entry point for molecular-dynamics simulations."""
     cli = NanoArgs(Config)
     config = cli.parse()
-    rich.print(config)
+    rich.print(config.model_dump())
     run(config)
     rich.print(analyze_md_file(config.run.out_file))
 

@@ -19,17 +19,16 @@ from __future__ import annotations
 
 from typing import Any, override
 
-import jax
 import jax.numpy as jnp
 
-from kups.core.data.index import Index
 from kups.core.typing import PyTree
 from kups.core.utils.jax import dataclass, field, tree_copy
-from kups.relaxation.optimizer import Optimizer
-from kups.relaxation.transforms._segmented_tree import (
+from kups.core.utils.segmented_tree import (
+    single_segment_prefix,
     tree_scale_per_row,
     tree_segment_norm,
 )
+from kups.relaxation.optimizer import ResetLayout, Resettable
 
 
 @dataclass
@@ -46,7 +45,7 @@ class ClipByGlobalNormState:
 
 
 @dataclass
-class ClipByGlobalNorm[Params](Optimizer[Params, ClipByGlobalNormState]):
+class ClipByGlobalNorm[Params](Resettable[Params, ClipByGlobalNormState]):
     """Clip the per-system L2 norm of updates to ``max_norm``.
 
     With ``index_prefix=None`` this reduces to the standard
@@ -76,7 +75,15 @@ class ClipByGlobalNorm[Params](Optimizer[Params, ClipByGlobalNormState]):
         del params, kwargs
         index_prefix = state.index_prefix
         if index_prefix is None:
-            index_prefix = jax.tree.map(lambda x: Index.new((0,) * len(x)), updates)
+            index_prefix = single_segment_prefix(updates)
         norm = tree_segment_norm(updates, index_prefix)
         scale = norm.map_data(lambda x: jnp.minimum(1.0, self.max_norm / (x + 1e-12)))
         return tree_scale_per_row(updates, scale, index_prefix), state
+
+    @property
+    @override
+    def reset_layout(
+        self,
+    ) -> ResetLayout[ClipByGlobalNormState, tuple[()], tuple[()]]:
+        """Nothing per system: the state only holds the index prefix from ``init``."""
+        return ResetLayout.empty()

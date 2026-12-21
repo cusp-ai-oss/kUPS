@@ -18,6 +18,13 @@ repos:
         args: [--select, I, --fix]
       - id: ruff-format # Run the formatter.
 
+  - repo: https://github.com/crate-ci/typos
+    rev: 276087d9a4f06398b3e04825487805e2d7375888  # v1.52.2
+    hooks:
+      - id: typos
+        types_or: [python, markdown]
+        args: [--force-exclude]
+
   - repo: local # Run pyright type checker
     hooks:
       - id: uv-lock-check
@@ -29,11 +36,48 @@ repos:
 
       - id: pyrefly
         name: pyrefly check
-        entry: uv run pyrefly check src/
+        entry: >-
+          uv run pyrefly check src/ ci/statistical/
+          test/relaxation/transforms/test_reset.py
+          test/relaxation/test_propagator.py
+          test/application/test_relax_data.py
+          test/core/test_stream.py
+          test/application/test_relax_streaming.py
+        language: system
+        types: [python]
+        files: ^(src/|ci/statistical/|test/relaxation/transforms/test_reset\.py$|test/relaxation/test_propagator\.py$|test/application/test_relax_data\.py$|test/core/test_stream\.py$|test/application/test_relax_streaming\.py$)
+        pass_filenames: false
+
+      - id: kups-lint
+        name: kUPS-specific checks
+        entry: uv run python ci/kups_lint.py src
+        language: system
+        types: [python]
+        files: ^(src/|ci/kups_lint)
+        pass_filenames: false
+
+      - id: kups-lint
+        name: kUPS-specific checks
+        entry: uv run python ci/kups_lint.py src
+        language: system
+        types: [python]
+        files: ^(src/|ci/kups_lint)
+        pass_filenames: false
+
+      - id: import-linter
+        name: layer contracts
+        entry: uv run lint-imports
         language: system
         types: [python]
         files: ^src/
         pass_filenames: false
+
+      - id: python-only-package
+        name: only Python sources in src/
+        entry: Data files, notebooks and READMEs belong outside src/
+        language: fail
+        files: ^src/
+        exclude: (\.pyi?|py\.typed)$
 
       - id: clear-notebook-output
         name: clear notebook output

@@ -24,7 +24,8 @@ Propagators are composable and JIT-compilable, enabling efficient simulation loo
 """
 
 import logging
-from typing import Any, Callable, Protocol, Self
+from collections.abc import Callable
+from typing import Any, Protocol, Self
 
 import jax
 import jax.core
@@ -48,8 +49,8 @@ from kups.core.utils.jax import (
     jit,
     key_chain,
     tree_structure,
-    tree_where_broadcast_last,
 )
+from kups.core.utils.ops import where_broadcast_last
 
 
 class StateProperty[State, Property](Protocol):
@@ -160,8 +161,7 @@ def propagate_and_fix[State](
         ValueError: If called inside a JAX transform.
         RuntimeError: If assertions still fail after ``max_tries`` attempts.
     """
-    is_traced = any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(state))
-    if is_traced:
+    if is_traced(state):
         raise ValueError("propagate_and_fix cannot be jax transformed.")
 
     for _ in range(max_tries):
@@ -170,7 +170,7 @@ def propagate_and_fix[State](
         if not out.failed_assertions:
             return state
         state = out.fix_or_raise(state)
-    raise RuntimeError("Failed to resolve potential after multiple attempts")
+    raise RuntimeError("Failed to resolve runtime assertions after multiple attempts")
 
 
 def compose_propagators[S](*propagators: Propagator[S]) -> Propagator[S]:
@@ -208,8 +208,7 @@ class CachePropagator[State, ResultType, **P](Propagator[State]):
 
     def __call__(self, key: Array, state: State) -> State:
         result = self.function(key, state)
-        state = self.update(state, result)
-        return state
+        return self.update(state, result)
 
 
 @dataclass
@@ -225,7 +224,6 @@ class IdentityPropagator[State](Propagator[State]):
 
 
 type LogProbabilityRatio = Table[SystemId, Array]
-"""Type alias for log probability ratio arrays."""
 
 
 class ChangesFn[State, Changes](Protocol):
@@ -317,7 +315,7 @@ def _apply_selected[S, I](
 
     def with_changed(values: list[Array]) -> S:
         out = list(leaves)
-        for i, value in zip(changed, values):
+        for i, value in zip(changed, values, strict=True):
             out[i] = value
         return treedef.unflatten(out)
 
@@ -392,14 +390,9 @@ class MCMCPropagator[State, Changes, Move: Patch[Any]](Propagator[State]):
     def __call__(self, key: Array, state: State) -> State:
         chain = key_chain(key)
 
-        # We disable JIT here because it allows us to preserve
-        # identities of through otherwise jax.jit compiled code.
-        # Without disable_jit_
-        # x is jax.jit(lambda x: x))(x) # False
-        # With disable_jit:
-        # with jax.disable_jit():
-        #     x is jax.jit(lambda x: x))(x) # True
-        # This allows us to skip many select_n calls.
+        # Disabling JIT keeps array identities through nested jitted calls
+        # (`x is jax.jit(lambda x: x)(x)` holds), which lets us skip many
+        # select_n calls.
         with jax.disable_jit():
             # Select and propose
             changes, move_log_ratio, which = propose_mixed(
@@ -409,9 +402,12 @@ class MCMCPropagator[State, Changes, Move: Patch[Any]](Propagator[State]):
             accept_key = next(chain)
 
             def accept_ratio(log_ratio: LogProbabilityRatio) -> Accept:
-                return log_ratio > jnp.log(
-                    jax.random.uniform(accept_key, (len(log_ratio),))
+                # log(1 - u) is finite for u in [0, 1); log(u) is -inf at u = 0, which
+                # would accept every finite ratio.
+                threshold = jnp.log1p(
+                    -jax.random.uniform(accept_key, (len(log_ratio),))
                 )
+                return log_ratio.map_data(lambda ratio: ratio >= threshold)
 
             patch = self.patch_fn(patch_key, state, changes)
             if self.is_noop is None:
@@ -648,8 +644,7 @@ class ResetOnErrorPropagator[State](Propagator[State]):
     def __call__(self, key: Array, state: State) -> State:
         new_state = self.propagator(key, state)
         mask = check_assertions(jax.tree.leaves(new_state)[0])
-        result_state = tree_where_broadcast_last(mask, new_state, state)
-        return result_state
+        return where_broadcast_last(mask, new_state, state)
 
 
 @dataclass
@@ -676,13 +671,13 @@ class ScheduledPropertyPropagator[State, Input, Value](Propagator[State]):
         ```python
         from kups.core.schedule import LinearSchedule
 
-        # Temperature annealing from 500K to 300K over 10000 steps
+        # Temperature annealing from 500 K to 300 K over 10000 steps
         temp_propagator = ScheduledPropertyPropagator(
             lens=lens(lambda s: s.temperature),
             input_view=lens(lambda s: s.step).get,
             schedule=LinearSchedule(
-                start=jnp.array(500.0),
-                end=jnp.array(300.0),
+                start=500.0 * u.K,
+                end=300.0 * u.K,
                 total_steps=jnp.array(10000)
             )
         )
@@ -774,16 +769,16 @@ class BakeConstantsPropagator[State](Propagator[State]):
             nonlocal leaf_mask
             with jax.disable_jit():
                 out = propagator(key, state)
-            in_struc = tree_structure(state)
-            out_struc = tree_structure(out)
-            assert in_struc == out_struc, (
+            in_treedef = tree_structure(state)
+            out_treedef = tree_structure(out)
+            assert in_treedef == out_treedef, (
                 "BakePropagator requires the same tree structure"
             )
-            in_leaves = in_struc.flatten_up_to(state)
-            out_leaves = out_struc.flatten_up_to(out)
+            in_leaves = in_treedef.flatten_up_to(state)
+            out_leaves = out_treedef.flatten_up_to(out)
             identical_leafes = tuple(
                 in_leaf is out_leaf and isinstance(in_leaf, Array)
-                for in_leaf, out_leaf in zip(in_leaves, out_leaves)
+                for in_leaf, out_leaf in zip(in_leaves, out_leaves, strict=True)
             )
             leaf_mask = identical_leafes
             return None
@@ -801,16 +796,16 @@ class BakeConstantsPropagator[State](Propagator[State]):
         return cls(propagator=propagator, const_indices=consts_indices, consts=consts)
 
     def __call__(self, key: Array, state: State) -> State:
-        struc = tree_structure(state)
-        leaves = struc.flatten_up_to(state)
+        treedef = tree_structure(state)
+        leaves = treedef.flatten_up_to(state)
         in_leaves = leaves
         leaves = list(leaves)
         # Use constants from the original state for the propagator
-        for idx, const in zip(self.const_indices, self.consts):
+        for idx, const in zip(self.const_indices, self.consts, strict=True):
             leaves[idx] = jnp.asarray(const)
-        out = self.propagator(key, struc.unflatten(leaves))
-        out_leaves = struc.flatten_up_to(out)
+        out = self.propagator(key, treedef.unflatten(leaves))
+        out_leaves = treedef.flatten_up_to(out)
         # For the output we want to preserve the original leaf identities to avoid copies
         for idx in self.const_indices:
             out_leaves[idx] = in_leaves[idx]
-        return struc.unflatten(out_leaves)
+        return treedef.unflatten(out_leaves)

@@ -10,8 +10,8 @@ crystals, vacuum clusters, and slab / wire geometries.
 """
 
 import jax.numpy as jnp
-from jax import Array
 
+from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell
 from kups.core.data import Table
 from kups.core.typing import (
@@ -26,7 +26,7 @@ from kups.core.utils.jax import jit
 @jit
 def center_of_mass[P: HasPositionsAndGroupIndex](
     particles: Table[ParticleId, P], cells: Cell[AnyPeriodicity]
-) -> Array:
+) -> units.Length:
     """Compute center of mass for indexed particle groups.
 
     Calculates the center of mass for each group of particles defined by
@@ -66,28 +66,26 @@ def center_of_mass[P: HasPositionsAndGroupIndex](
     # Index the first particle of each group
     ref_idx = group.select_per_label(jnp.zeros(num_groups, dtype=int))
     positions = particles.data.positions
-    if isinstance(particles.data, HasWeights):
-        weight = particles.data.weights[:, None]
-    elif isinstance(particles.data, HasMasses):
-        weight = particles.data.masses[:, None]
+    # Each particle's share of its group's total weight.
+    data = particles.data
+    if isinstance(data, HasWeights):
+        share = data.weights / group.sum_over(data.weights)[group]
+    elif isinstance(data, HasMasses):
+        share = data.masses / group.sum_over(data.masses)[group]
     else:
-        weight = jnp.ones_like(positions[:, 0])[:, None]
+        share = 1 / group.counts[group].astype(positions.dtype)
     offsets = positions[ref_idx]
     rel_positions = positions - Table(group.keys, offsets)[group]
     rel_positions = batched_cells.wrap(rel_positions)
-    center_of_masses = group.sum_over(rel_positions * weight).data
-    center_of_masses /= group.sum_over(weight).data
-    center_of_masses += offsets
-    center_of_masses = cells.wrap(center_of_masses)
-    return center_of_masses
+    return cells.wrap(group.sum_over(rel_positions * share[:, None]).data + offsets)
 
 
 @jit
 def to_relative_positions[P: HasPositionsAndGroupIndex](
     particles: Table[ParticleId, P],
     cells: Cell[AnyPeriodicity],
-    center_of_masses: Array | None = None,
-) -> Array:
+    center_of_masses: units.Length | None = None,
+) -> units.Length:
     """Calculate particle positions relative to their group's center of mass.
 
     Transforms absolute particle positions to positions relative to each
@@ -123,8 +121,8 @@ def to_relative_positions[P: HasPositionsAndGroupIndex](
 def to_absolute_positions[P: HasPositionsAndGroupIndex](
     particles: Table[ParticleId, P],
     cells: Cell[AnyPeriodicity],
-    center_of_masses: Array,
-) -> Array:
+    center_of_masses: units.Length,
+) -> units.Length:
     """Calculate absolute positions from relative positions and group COMs.
 
     Inverse operation of `to_relative_positions`. Converts positions defined
