@@ -245,7 +245,7 @@ jobs:
       # The PR may try to instruct it, so it answers in a fixed JSON shape that
       # the next steps handle.
       - id: claude
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ github.token }}
@@ -314,7 +314,7 @@ jobs:
           echo "schema=$(jq -c .review .github/config/review-schema.json)" >> "$GITHUB_OUTPUT"
       - if: hashFiles('findings.json') != ''
         id: claude
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ github.token }}
