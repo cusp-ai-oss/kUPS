@@ -60,12 +60,22 @@ from kups.md.observables import (
 from kups.observables.stress import stress_via_virial_theorem
 
 type Integrator = Literal[
-    "verlet", "baoab_langevin", "csvr", "csvr_npt", "baoab_npt_langevin"
+    "verlet",
+    "baoab_langevin",
+    "csvr",
+    "csvr_npt",
+    "csvr_npt_euler",
+    "baoab_npt_langevin",
 ]
 
 # χ constant in the Gao-Fang-Wang NPT Langevin barostat-pressure term
 # (Appendix A, ν/d − 1). For 3D lower-triangular cell with ν = d(d+1)/2 = 6.
 _GAO_CHI: int = 1
+
+
+def _thermal_energy(temperature: units.Temperature) -> units.Energy:
+    """Thermal energy $k_B T$ in the dtype of the temperature."""
+    return units.constants.k_B.astype(temperature.dtype) * temperature
 
 
 @runtime_checkable
@@ -429,7 +439,7 @@ class StochasticStep[State](Propagator[State]):
         particles = particle_lens.get()
         sys = self.system(state)[particles.data.system]
         # kT: thermal energy
-        thermal_energy_per_particle = units.constants.k_B * sys.temperature
+        thermal_energy_per_particle = _thermal_energy(sys.temperature)
         # Ornstein-Uhlenbeck coefficients
         # c₁ = e^(-γΔt)
         damping_factor = jax.numpy.exp(-sys.friction_coefficient * sys.time_step)
@@ -587,7 +597,7 @@ class CSVRStep[State](Propagator[State]):
         # Δt: timestep
         timestep = system.data.time_step
         # kT: thermal energy
-        target_thermal_energy = units.constants.k_B * system.data.temperature
+        target_thermal_energy = _thermal_energy(system.data.temperature)
         # τ: thermostat time constant
         thermostat_timescale = system.data.thermostat_time_constant
         # N_dof: degrees of freedom
@@ -607,11 +617,14 @@ class CSVRStep[State](Propagator[State]):
         # Generate random numbers for scaling
         key1, key2 = jax.random.split(key)
         # R₁ ~ N(0,1)
-        gaussian_noise = jax.random.normal(key1, dtype=float)
+        gaussian_noise = jax.random.normal(key1, dtype=kinetic_energy_current.dtype)
 
         # R₂ ~ χ²(N_dof-1)
         chi_squared_noise = segment_chi_squared(
-            key2, particles.data.system, degrees_of_freedom - 1
+            key2,
+            particles.data.system,
+            degrees_of_freedom - 1,
+            dtype=kinetic_energy_current.dtype,
         )
 
         # CSVR scaling coefficients
@@ -781,7 +794,7 @@ class StochasticCellRescalingStep[State](Propagator[State]):
         # Δt: timestep
         timestep = params.time_step
         # kT: thermal energy
-        thermal_energy = units.constants.k_B * params.temperature
+        thermal_energy = _thermal_energy(params.temperature)
         # P₀: target pressure
         target_pressure = params.target_pressure
         # τP: barostat time constant
@@ -866,6 +879,7 @@ def make_csvr_npt_step[State](
     systems: Lens[State, Table[SystemId, IsMDSystemNPT]],
     derivative_computation: Propagator[State],
     flow: Flow[State, units.Length],
+    refresh_after_barostat: bool = True,
 ) -> SequentialPropagator[State]:
     r"""Create NPT integrator for isothermal-isobaric (NPT) ensemble sampling.
 
@@ -883,7 +897,7 @@ def make_csvr_npt_step[State](
         - Compute $\mathbf{F}(t+\Delta t)$ — force evaluation
         - $\mathbf{p}(t+\Delta t) = \mathbf{p}(t+\Delta t/2) + \mathbf{F}(t+\Delta t) \cdot \Delta t/2$ — half momentum step
     3. Stochastic cell rescaling (pressure control)
-    4. Recompute forces and stress after box/position scaling
+    4. Recompute forces and stress after box/position scaling, if ``refresh_after_barostat``
 
     Args:
         particles: Lens to get/set indexed particle data (momenta $\\mathbf{p}$, positions $\\mathbf{r}$,
@@ -894,6 +908,8 @@ def make_csvr_npt_step[State](
             degrees of freedom $N_{\\text{dof}}$, thermostat time constant $\\tau_T$)
         derivative_computation: Propagator to compute forces $\\mathbf{F}$ and stress tensor $\\mathbf{W}$ from state
         flow: Flow operator for position updates (handles boundary conditions)
+        refresh_after_barostat: If False, skip step 4. This is the Euler integrator of Bernetti & Bussi
+            (2020, Sec. II.4): one derivative evaluation per step, for slow barostats ($\tau_P \gg \Delta t$)
 
     Returns:
         SequentialPropagator implementing the CSVR-NPT algorithm
@@ -920,7 +936,10 @@ def make_csvr_npt_step[State](
             derivative_computation,
             MomentumStep(particles, params_half),
             StochasticCellRescalingStep(particles, systems),
-            derivative_computation,
+            # Without the refresh the next step's first half kick uses the forces from
+            # before the rescale: their error grows with |μ - 1| and the step is not
+            # time-reversible.
+            *((derivative_computation,) if refresh_after_barostat else ()),
         )
     )
 
@@ -1019,10 +1038,10 @@ class CellMomentumKick[State](Propagator[State]):
 
         V_inv = sys.data.cell.inverse_vectors  # lower-tri
         V_det = sys.data.cell.volume  # (n,)
-        chi_kT = _GAO_CHI * units.constants.k_B * params.temperature  # (n,)
+        chi_kT = _GAO_CHI * _thermal_energy(params.temperature)  # (n,)
         P_target = params.target_pressure  # (n,)
         P_ins = instantaneous_pressure_tensor(par, sys)  # (n, 3, 3) symmetric
-        P_diff = P_ins - P_target[..., None, None] * jnp.eye(3)
+        P_diff = P_ins - P_target[..., None, None] * jnp.eye(3, dtype=P_ins.dtype)
 
         # Paper-side kick = det(h)·(P_diff @ V_inv) − χkT·V_inv.
         # kUPS-side kick = (paper kick)^T  (since kUPS p^h = paper p^h transposed).
@@ -1105,7 +1124,7 @@ class CellStochasticStep[State](Propagator[State]):
         params = sys.data.integrator_params
         gamma = params.barostat_friction
         M = params.barostat_mass
-        kT = units.constants.k_B * params.temperature
+        kT = _thermal_energy(params.temperature)
         dt = params.time_step
         damp = jnp.exp(-gamma * dt[..., None, None])
         noise_amp = units.sqrt(M * kT[..., None, None] * (1.0 - damp**2))
