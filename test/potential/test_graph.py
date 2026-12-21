@@ -5,6 +5,7 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import numpy.testing as npt
 import pytest
 
@@ -148,6 +149,65 @@ class TestGraphPairEnergy:
         result = jax.jit(energy)(inp)
         assert result.data.keys == systems.keys
         testing.assert_allclose(result.data.data, jnp.array([72.0, 0.0, 0.0]), EV)
+
+    @pytest.mark.parametrize("n_sys", [1, 2])
+    def test_totals_and_gradients_equal_the_per_edge_sum(self, n_sys: int):
+        """Padding and a buffer particle add nothing to a system or its gradients."""
+        rng = np.random.default_rng(n_sys)
+        n = 8
+        # The last particle is a buffer row: its system is out of range.
+        owner = np.append(np.arange(n - 1) * n_sys // (n - 1), n_sys)
+        pairs = [(i, j) for i in range(n) for j in range(n) if i != j]
+        pairs += [(n, n)] * 3
+        raw = jnp.asarray(pairs)
+        offsets = jnp.asarray(rng.integers(-1, 2, (len(pairs), 1, 3)), float)
+        positions = jnp.asarray(rng.uniform(0, 6, (n, 3)))
+        lattice = jnp.asarray(
+            np.tril(6 * np.eye(3) + rng.normal(0, 0.3, (n_sys, 3, 3)))
+        )
+        weights = jnp.arange(1.0, n_sys + 1)
+        pair = PairEnergy[Table[SystemId, units.Length], _PointData, jax.Array](
+            kernel=lambda params, left, right, rij, r2, system: (
+                left * right * jnp.sqrt(r2.to(A**2)) * EV
+            ),
+            features=lambda p: p.species,
+            cutoffs=lambda p: p,
+        )
+        species = jnp.asarray(rng.uniform(1, 2, n))
+
+        def totals(positions: jax.Array, lattice: jax.Array) -> jax.Array:
+            system = Index(tuple(SystemId(i) for i in range(n_sys)), jnp.asarray(owner))
+            data = _PointData(as_length(positions), species, system, system, system)
+            particles = Table.arange(data, label=ParticleId)
+            systems = _make_systems(lattice, jnp.full(n_sys, 100.0))
+            edges = Edges[Literal[2]](Index(particles.keys, raw), offsets)
+            inp = GraphPotentialInput(
+                _system_cutoffs(systems), HyperGraph(particles, systems, edges)
+            )
+            return GraphPairEnergy(pair)(inp).data.data.to(EV)
+
+        def per_edge(positions: jax.Array, lattice: jax.Array) -> jax.Array:
+            i, j = raw[:-3, 0], raw[:-3, 1]
+            same = jnp.asarray(owner[i] == owner[j]) & jnp.asarray(owner[i] < n_sys)
+            cell = jnp.tril(lattice)[jnp.minimum(owner[i], n_sys - 1)]
+            rij = positions[j] - positions[i]
+            rij += jnp.einsum("ek,ekl->el", offsets[:-3, 0], cell)
+            energy = species[i] * species[j] * jnp.sqrt((rij**2).sum(-1))
+            onehot = jnp.asarray(owner[i][:, None] == np.arange(n_sys))
+            return jnp.where(same[:, None] & onehot, energy[:, None], 0).sum(0) / 2
+
+        npt.assert_allclose(
+            totals(positions, lattice), per_edge(positions, lattice), rtol=1e-12
+        )
+        assert float(jnp.abs(totals(positions, lattice)).min()) > 0
+
+        def weighted(fn):
+            return lambda *x: (weights * fn(*x)).sum()
+
+        grads = jax.grad(weighted(totals), (0, 1))(positions, lattice)
+        expected = jax.grad(weighted(per_edge), (0, 1))(positions, lattice)
+        for got, want in zip(grads, expected, strict=True):
+            npt.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
 
 
 class TestPointCloud:
