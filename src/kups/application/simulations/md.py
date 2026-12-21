@@ -3,9 +3,9 @@
 
 """Unified molecular-dynamics entry point.
 
-The force field is selected by the ``potential`` config (LJ / tojax-MLFF /
-torch-MLFF). The potential is built directly with its parameters, so a single
-force-field-agnostic ``MdState`` and driver serve every backend.
+The force field is selected by the ``potential`` config (LJ / LJ with Ewald /
+tojax-MLFF / torch-MLFF). The potential is built directly with its parameters,
+so a single force-field-agnostic ``MdState`` and driver serve every backend.
 """
 
 from __future__ import annotations
@@ -41,11 +41,18 @@ from kups.application.simulations.potentials import (
     TojaxPotentialConfig,
     UmaConfig,
 )
+from kups.application.utils.propagate import make_cycle_function
 from kups.core.data import Table
 from kups.core.lens import identity_lens
-from kups.core.neighborlist import UniversalNeighborlistParameters
+from kups.core.neighborlist import (
+    SkinList,
+    SkinNeighborList,
+    UniversalNeighborlistParameters,
+)
+from kups.core.propagator import propagate_and_fix
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import key_chain
+from kups.potential.common.graph import merge_graph_pair_potentials
 
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_enable_x64", True)
@@ -72,8 +79,6 @@ def run(config: Config) -> None:
     seed = time.time_ns() if config.run.seed is None else config.run.seed
     chain = key_chain(jax.random.key(seed))
     state_lens = identity_lens(MdState)
-    potential, cutoff = config.potential.build(state_lens, POSITIONS_AND_CELL)
-    propagator = make_md_propagator(state_lens, config.md.integrator, potential)
 
     all_particles: list[Table[ParticleId, MDParticles]] = []
     all_systems: list[Table[SystemId, MDSystems]] = []
@@ -85,6 +90,10 @@ def run(config: Config) -> None:
         all_systems.append(systems_i)
     particles, systems = Table.union(all_particles, all_systems)
 
+    potential, cutoff = config.potential.build(
+        state_lens, POSITIONS_AND_CELL, particles, systems, SkinNeighborList.from_state
+    )
+
     base = 1 if isinstance(config.potential, TojaxPotentialConfig) else 2
     multiplier = 2.0 if isinstance(config.potential, MaceConfig | UmaConfig) else 1.0
     neighborlist_params = UniversalNeighborlistParameters.estimate(
@@ -94,8 +103,14 @@ def run(config: Config) -> None:
         particles=particles,
         systems=systems,
         neighborlist_params=neighborlist_params,
+        skin_list=SkinList.create(particles, systems, cutoff, config.md.skin),
         step=jnp.array([0]),
     )
+    potential = merge_graph_pair_potentials(potential, state)
+    evaluate_forces, propagator = make_md_propagator(
+        state_lens, config.md.integrator, potential
+    )
+    state = propagate_and_fix(make_cycle_function(evaluate_forces), next(chain), state)
     run_md(next(chain), propagator, state, config.run)
 
 

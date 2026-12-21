@@ -9,7 +9,8 @@ import jax.numpy as jnp
 
 from kups.application.mcmc.analysis import analyze_mcmc_file
 from kups.application.mcmc.data import AdsorbateConfig, HostConfig, RunConfig
-from kups.application.simulations.mcmc_rigid import Config, EwaldConfig, LJConfig
+from kups.application.simulations.mcmc_rigid import Config, LJConfig
+from kups.application.simulations.potentials import EwaldConfig
 from kups.core import units
 from kups.core.units import catalog as u
 

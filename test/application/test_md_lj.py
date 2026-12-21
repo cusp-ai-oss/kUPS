@@ -3,30 +3,39 @@
 
 """End-to-end smoke test for the Lennard-Jones MD entry point."""
 
+import dataclasses
 import tempfile
 
 import ase.build
+import ase.io
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pydantic
 import pytest
+from ase.calculators.lj import LennardJones
 
 from kups.application.md.analysis import analyze_md_file
-from kups.application.md.data import MdParameters, MdRunConfig
+from kups.application.md.data import MdParameters, MdRunConfig, MdState
 from kups.application.simulations import md
 from kups.application.simulations.md import Config, run
 from kups.application.simulations.potentials import LjPotentialConfig
+from kups.application.utils.propagate import make_cycle_function
+from kups.core import units
+from kups.core.neighborlist import SkinList
+from kups.core.propagator import LoopPropagator, Propagator, propagate_and_fix
 from kups.core.units import catalog as u
-from test.units import EV
+from kups.core.units import testing
+from test.units import AMU, EV, FORCE, A
 
 
-def _ar_cif(rattle: float = 0.0) -> str:
+def _ar_cif(rattle: float = 0.0, cubic: bool = False) -> str:
     """Write a small fcc-argon supercell (32 atoms, ~10.6 Å cube) as a P1 CIF.
 
     Labels are kept uniform (``Ar``) so they match the LJ parameter table;
     ASE's CIF writer would otherwise uniquify them to ``Ar1``, ``Ar2``, ...
     """
-    atoms = ase.build.bulk("Ar", "fcc", a=5.3) * (2, 2, 2)
+    atoms = ase.build.bulk("Ar", "fcc", a=5.3, cubic=cubic) * (2, 2, 2)
     if rattle:
         atoms.rattle(rattle, seed=1)
     a, b, c, al, be, ga = atoms.cell.cellpar()
@@ -115,6 +124,131 @@ def test_replicas_get_independent_momenta(monkeypatch: pytest.MonkeyPatch) -> No
     run(_config(_tmp_h5(), inp).model_copy(update={"inp_files": (inp, inp)}))
     first, second = np.split(np.asarray(captured["s"].particles.data.momenta.value), 2)
     assert not np.allclose(first, second)
+
+
+def _propagator_and_state(
+    monkeypatch: pytest.MonkeyPatch, skin: float = 1.0
+) -> tuple[Propagator[MdState], MdState]:
+    """What ``run`` hands to ``run_md`` for hot, rattled argon under NVE."""
+    captured = {}
+    monkeypatch.setattr(
+        md,
+        "run_md",
+        lambda key, propagator, state, config: captured.update(p=propagator, s=state),
+    )
+    config = _config(_tmp_h5(), _ar_cif(rattle=0.1, cubic=True))
+    hot = {
+        "integrator": "verlet",
+        "temperature": 300.0 * u.K,
+        "skin": skin * u.angstrom,
+    }
+    short = {"cutoff": 4.0 * u.angstrom}
+    run(
+        config.model_copy(
+            update={
+                "md": config.md.model_copy(update=hot),
+                "potential": config.potential.model_copy(update=short),
+            }
+        )
+    )
+    return captured["p"], captured["s"]
+
+
+def test_skin_does_not_change_the_trajectory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A list kept over many steps gives the positions of one built at every step."""
+    finals = []
+    for skin in (0.0, 1.0):
+        propagator, state = _propagator_and_state(monkeypatch, skin)
+        built_at = np.asarray(state.skin_list.reference.positions.to(u.angstrom))
+        cycle = make_cycle_function(LoopPropagator(propagator, 50))
+        for key in jax.random.split(jax.random.key(0), 4):
+            state = propagate_and_fix(cycle, key, state)
+        finals.append(np.asarray(state.particles.data.positions.to(u.angstrom)))
+        reference = np.asarray(state.skin_list.reference.positions.to(u.angstrom))
+        assert np.abs(reference - built_at).max() > 0, "the list was never built again"
+    assert np.abs(finals[1] - reference).max() > 0, "the list was built at every step"
+    np.testing.assert_allclose(finals[1], finals[0], rtol=1e-9, atol=1e-9)
+
+
+def test_negative_skin_is_rejected() -> None:
+    """A negative skin would list fewer pairs than the cutoff needs."""
+    md = _config(_tmp_h5(), "unused").md
+    with pytest.raises(pydantic.ValidationError, match="skin"):
+        MdParameters(**{**md.model_dump(), "skin": "-0.5 angstrom"})
+
+
+def test_step_repairs_a_skin_list_too_small_to_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rebuild that outgrows its capacities fails the step, which is then redone."""
+    propagator, state = _propagator_and_state(monkeypatch)
+    cycle = make_cycle_function(propagator)
+    key = jax.random.key(0)
+    # A list of the same particles three times as far apart holds few pairs.
+    dilute = SkinList.create(
+        state.particles.map_data(
+            lambda p: dataclasses.replace(p, positions=3.0 * p.positions)
+        ),
+        state.systems.map_data(lambda s: dataclasses.replace(s, cell=s.cell * 3.0)),
+        state.skin_list.cutoffs,
+        state.skin_list.skin,
+    )
+    assert dilute.parameters.avg_edges < state.skin_list.parameters.avg_edges
+    small = dataclasses.replace(jax.tree.map(jnp.copy, state), skin_list=dilute)
+    failed = cycle(key, jax.tree.map(jnp.copy, small))
+    assert failed.failed_assertions
+    np.testing.assert_array_equal(
+        failed.value.particles.data.positions.to(u.angstrom),
+        state.particles.data.positions.to(u.angstrom),
+    )
+    expected = propagate_and_fix(cycle, key, jax.tree.map(jnp.copy, state))
+    repaired = propagate_and_fix(cycle, key, small)
+    assert repaired.skin_list.parameters.avg_edges > dilute.parameters.avg_edges
+    np.testing.assert_allclose(
+        repaired.particles.data.positions.to(u.angstrom),
+        expected.particles.data.positions.to(u.angstrom),
+        rtol=1e-12,
+    )
+
+
+def test_first_step_uses_initial_forces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first Verlet step of two rattled systems kicks with the forces of the
+    input positions, as ASE's Lennard-Jones computes them."""
+    captured = {}
+    run_md = md.run_md
+    monkeypatch.setattr(md, "run_md", lambda *args: captured.update(s=run_md(*args)))
+    inp_files = (_ar_cif(rattle=0.1), _ar_cif(rattle=0.2))
+    config = _config(_tmp_h5(), inp_files[0])
+    config = config.model_copy(
+        update={
+            "run": config.run.model_copy(update={"num_steps": 1}),
+            "md": config.md.model_copy(
+                update={"integrator": "verlet", "initialize_momenta": False}
+            ),
+            "inp_files": inp_files,
+        }
+    )
+    run(config)
+    state = captured["s"]
+    time_step = config.md.time_step
+    positions, momenta = [], []
+    for path in inp_files:
+        atoms = ase.io.read(path)
+        atoms.calc = LennardJones(sigma=3.405, epsilon=0.010326, rc=5.0)  # _config
+        forces, masses = atoms.get_forces() * FORCE, atoms.get_masses()[:, None] * AMU
+        atoms.positions += (forces / masses * time_step**2 / 2).to(A)
+        positions.append(atoms.positions)
+        momenta.append((forces + atoms.get_forces() * FORCE) * time_step / 2)
+    cells = state.systems.map_data(lambda s: s.cell)[state.particles.data.system]
+    delta = state.particles.data.positions - np.concatenate(positions) * A
+    assert np.abs(cells.wrap(delta).to(A)).max() < 1e-10
+    testing.assert_allclose(
+        state.particles.data.momenta,
+        units.concatenate(momenta),
+        FORCE * u.fs,
+        rtol=0,
+        atol=1e-10,
+    )
 
 
 def test_seed_zero_is_a_fixed_seed(monkeypatch: pytest.MonkeyPatch) -> None:
