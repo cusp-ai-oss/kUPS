@@ -105,13 +105,13 @@ def _propagator_and_state(
 
 
 def test_mesh_and_direct_sum_give_the_same_steps(monkeypatch: pytest.MonkeyPatch):
-    """Two systems step alike with the reciprocal sum on a mesh or over k-vectors."""
+    """Converged reciprocal sums give the same steps in two systems."""
     inp_files = (_salt_cif(0.4, seed=0), _salt_cif(0.4, seed=1))
     energies, positions = [], []
     for reciprocal in ("pme", "ewald"):
-        propagator, state = _propagator_and_state(
-            monkeypatch, _config(reciprocal, *inp_files)
-        )
+        config = _config(reciprocal, *inp_files)
+        config.potential.ewald.precision = 1e-8
+        propagator, state = _propagator_and_state(monkeypatch, config)
         cycle = make_cycle_function(LoopPropagator(propagator, 3))
         state = propagate_and_fix(cycle, jax.random.key(0), state)
         energies.append(np.asarray(state.systems.data.potential_energy.to(EV)))
