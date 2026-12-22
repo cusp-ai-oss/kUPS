@@ -696,6 +696,10 @@ def dataclass[T](
                 tuple(getattr(x, n) for n in meta_fields),
             )
 
+        has_validation = hasattr(dcls, "__post_init__") or hasattr(
+            dcls, "_unflatten_post_init"
+        )
+
         def _unflatten(
             meta: tuple[object, ...],
             data: Iterable[Any],
@@ -706,11 +710,18 @@ def dataclass[T](
             _post_init: Callable[[Any], None] | None = getattr(
                 dcls, "_unflatten_post_init", None
             ),
+            _check_placeholders: bool = bool(data_fields) and has_validation,
         ) -> T:
+            data = tuple(data)
             kwargs = dict(zip(_data, data, strict=True))
             kwargs.update(
                 (n, v) for n, v in zip(_meta, meta, strict=True) if n in _init_meta
             )
+            if _check_placeholders and not getattr(_no_post_init, "active", False):
+                leaves = jax.tree_util.tree_leaves(data)
+                if not leaves or any(not _is_array_leaf(x) for x in leaves):
+                    with no_post_init():
+                        return _cls(**kwargs)
             if _post_init is None:
                 return _cls(**kwargs)
             with no_post_init():
@@ -726,6 +737,10 @@ def dataclass[T](
     if cls is None:
         return make_dataclass
     return make_dataclass(cls)
+
+
+def _is_array_leaf(leaf: object) -> bool:
+    return hasattr(leaf, "shape") and hasattr(leaf, "dtype")
 
 
 _no_post_init = threading.local()

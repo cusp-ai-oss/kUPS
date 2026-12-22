@@ -823,3 +823,52 @@ def test_skip_on_cpu_skips_only_on_cpu(
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
     out = skip_on_cpu(jnp.array(False), lambda x: x + 1, lambda x: x - 1, 1)
     assert out == expected
+
+
+@dataclass
+class _Strict:
+    values: jax.Array
+
+    @skip_post_init_if_disabled
+    def __post_init__(self) -> None:
+        assert isinstance(self.values, jax.Array) or hasattr(self.values, "dtype")
+        assert self.values.ndim == 1, "values must be 1-D"
+
+
+@dataclass
+class _StrictOuter:
+    inner: _Strict
+
+    @skip_post_init_if_disabled
+    def __post_init__(self) -> None:
+        assert self.inner.values.ndim == 1, "inner values must be 1-D"
+
+
+class TestPlaceholderUnflatten:
+    """Unflatten skips validation for placeholder leaves and keeps it for arrays."""
+
+    def test_object_sentinels_skip_validation(self) -> None:
+        _, treedef = jax.tree.flatten(_Strict(jnp.arange(3.0)))
+        rebuilt = jax.tree.unflatten(treedef, [object()])
+        assert not isinstance(rebuilt.values, jax.Array)
+
+    def test_none_erasure_skips_validation(self) -> None:
+        _, treedef = jax.tree.flatten(_Strict(jnp.arange(3.0)))
+        rebuilt = jax.tree.unflatten(treedef, [None])
+        assert rebuilt.values is None
+
+    def test_shape_placeholders_skip_validation(self) -> None:
+        rebuilt = jax.tree.map(lambda x: x.shape, _Strict(jnp.arange(3.0)))
+        assert rebuilt.values == (3,)
+
+    def test_real_leaves_still_validate(self) -> None:
+        _, treedef = jax.tree.flatten(_Strict(jnp.arange(3.0)))
+        with pytest.raises(AssertionError, match="1-D"):
+            jax.tree.unflatten(treedef, [jnp.zeros((2, 2))])
+        ok = jax.tree.unflatten(treedef, [jnp.arange(5.0)])
+        assert ok.values.shape == (5,)
+
+    def test_nested_placeholders_skip_outer_validation(self) -> None:
+        _, treedef = jax.tree.flatten(_StrictOuter(_Strict(jnp.arange(3.0))))
+        rebuilt = jax.tree.unflatten(treedef, [object()])
+        assert not isinstance(rebuilt.inner.values, jax.Array)
