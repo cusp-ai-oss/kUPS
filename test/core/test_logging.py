@@ -9,17 +9,29 @@ import tempfile
 from typing import Self
 from unittest.mock import MagicMock, patch
 
+import jax.numpy as jnp
+import numpy as np
+import numpy.testing as npt
+import pytest
+
 from kups.core.lens import view
-from kups.core.logging import CompositeLogger, NullLogger, ProfileLogger, TqdmLogger
+from kups.core.logging import (
+    CompositeLogger,
+    NullLogger,
+    ProfileLogger,
+    StateBatch,
+    TqdmLogger,
+)
 
 
-class CounterLogger:
+class CounterLogger[T]:
     """Simple logger that records calls for testing."""
 
     def __init__(self) -> None:
         self.entered = False
         self.exited = False
-        self.logs: list[tuple[str, int]] = []
+        self.logs: list[tuple[T, int]] = []
+        self.batches: list[tuple[StateBatch[T], int]] = []
 
     def __enter__(self) -> Self:
         self.entered = True
@@ -28,8 +40,13 @@ class CounterLogger:
     def __exit__(self, *exc: object) -> None:
         self.exited = True
 
-    def log(self, state: str, step: int) -> None:
+    def log(self, state: T, step: int) -> None:
         self.logs.append((state, step))
+
+    def log_batch(self, states: StateBatch[T], start_step: int) -> None:
+        self.batches.append((states, start_step))
+        for offset in range(len(states)):
+            self.logs.append((states[offset], start_step + offset))
 
 
 class TestNullLogger:
@@ -164,3 +181,76 @@ class TestProfileLogger:
                     for i in range(5):
                         logger.log("s", i)
                 mock_trace.assert_not_called()
+
+    def test_log_batch_traces_across_block_boundaries(self) -> None:
+        batch = StateBatch.from_states([np.array(0.0), np.array(1.0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            logger: ProfileLogger[np.ndarray] = ProfileLogger(
+                tmp, start_step=3, end_step=5
+            )
+            with patch("kups.core.logging.jax.profiler.trace") as mock_trace:
+                ctx = MagicMock()
+                mock_trace.return_value = ctx
+                with logger:
+                    logger.log_batch(batch, 0)
+                    ctx.__enter__.assert_not_called()
+                    logger.log_batch(batch, 2)
+                    ctx.__enter__.assert_called_once()
+                    ctx.__exit__.assert_not_called()
+                    logger.log_batch(batch, 4)
+                    ctx.__exit__.assert_called_once()
+
+
+class TestStateBatchAndBatchedLoggers:
+    def test_from_states_indexing_slicing_and_select(self) -> None:
+        states = [{"x": np.array([i, i + 1])} for i in range(6)]
+        batch = StateBatch.from_states(states)
+        assert len(batch) == 6
+        assert all(isinstance(a, np.ndarray) for a in batch.arrays)
+        npt.assert_array_equal(batch[2]["x"], np.array([2, 3]))
+        npt.assert_array_equal(batch[-1]["x"], np.array([5, 6]))
+
+        sliced = batch[1:5:2]
+        assert len(sliced) == 2
+        npt.assert_array_equal(sliced[0]["x"], np.array([1, 2]))
+        npt.assert_array_equal(sliced[1]["x"], np.array([3, 4]))
+
+        # Full range returns the batch itself; strided selection shares memory.
+        assert batch.select(list(range(6))) is batch
+        strided = batch.select([0, 2, 4])
+        assert np.shares_memory(strided.arrays[0], batch.arrays[0])
+        npt.assert_array_equal(strided[1]["x"], np.array([2, 3]))
+
+        # Non-uniform offsets gather into a new batch; empty returns length 0.
+        gathered = batch.select([0, 1, 4])
+        assert len(gathered) == 3
+        npt.assert_array_equal(gathered[2]["x"], np.array([4, 5]))
+        assert len(batch.select([])) == 0
+
+    def test_from_states_validation(self) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            StateBatch.from_states([])
+        with pytest.raises(ValueError, match="same structure"):
+            StateBatch.from_states([{"a": jnp.array(1.0)}, {"b": jnp.array(2.0)}])
+
+    def test_composite_null_and_tqdm_log_batch(self) -> None:
+        batch = StateBatch.from_states([np.array(1.0), np.array(2.0), np.array(3.0)])
+        null: NullLogger[np.ndarray] = NullLogger()
+        counter: CounterLogger[np.ndarray] = CounterLogger()
+        tqdm_logger: TqdmLogger[np.ndarray] = TqdmLogger(
+            num_steps=3, postfix=view(lambda s: {"last": float(s)})
+        )
+        with CompositeLogger(null, counter, tqdm_logger) as composite:
+            assert tqdm_logger._pbar is not None
+            with (
+                patch.object(
+                    tqdm_logger._pbar, "update", return_value=True
+                ) as mock_update,
+                patch.object(tqdm_logger._pbar, "set_postfix") as mock_postfix,
+            ):
+                composite.log_batch(batch, 0)
+                mock_update.assert_called_once_with(3)
+                mock_postfix.assert_called_once_with({"last": 3.0})
+        assert len(counter.batches) == 1
+        assert [step for _, step in counter.logs] == [0, 1, 2]
+        npt.assert_array_equal([float(s) for s, _ in counter.logs], [1.0, 2.0, 3.0])

@@ -20,6 +20,7 @@ from kups.application.utils.propagate import (
 from kups.core.logging import CompositeLogger, TqdmLogger
 from kups.core.propagator import Propagator
 from kups.core.storage import HDF5StorageWriter, WriterGroupConfig
+from kups.core.utils.functools import identity
 from kups.core.utils.jax import key_chain
 
 
@@ -71,7 +72,7 @@ def run_mcmc[State: IsMCMCState](
             compression=logged_data.fixed.compression,
         ),
         per_step=WriterGroupConfig(
-            lambda sample: sample,
+            identity,
             logged_data.per_step.logging_frequency,
             compression=logged_data.per_step.compression,
         ),
