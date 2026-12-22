@@ -8,9 +8,11 @@ import tempfile
 
 import ase.build
 import ase.io
+import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpy.testing as npt
 import pydantic
 import pytest
 from ase.calculators.lj import LennardJones
@@ -71,9 +73,17 @@ def _tmp_h5() -> str:
     return f.name
 
 
-def _config(out_file: str, inp_file: str) -> Config:
+def _config(
+    out_file: str, inp_file: str, num_steps: int = 5, block_size: int = 1
+) -> Config:
     return Config(
-        run=MdRunConfig(out_file=out_file, num_steps=5, num_warmup_steps=0, seed=42),
+        run=MdRunConfig(
+            out_file=out_file,
+            num_steps=num_steps,
+            num_warmup_steps=0,
+            block_size=block_size,
+            seed=42,
+        ),
         md=MdParameters(
             temperature="100 K",
             time_step="2 fs",
@@ -112,6 +122,37 @@ class TestRun:
         kelvin = result.temperature.mean.to(u.K)
         assert jnp.isfinite(kelvin).all().item()
         assert (kelvin >= 0.0).all().item()
+
+
+def _logged_arrays(block_size: int) -> dict[str, np.ndarray]:
+    """Run 11 thermostatted steps; return every numeric dataset of the output file."""
+    config = _config(_tmp_h5(), _ar_cif(rattle=0.05), 11, block_size)
+    run(config)
+    arrays: dict[str, np.ndarray] = {}
+
+    def collect(name: str, item: h5py.Group | h5py.Dataset) -> None:
+        if isinstance(item, h5py.Dataset) and item.dtype.kind in "biuf":
+            arrays[name] = item[...]
+
+    with h5py.File(config.run.out_file) as file:
+        file.visititems(collect)
+    return arrays
+
+
+@pytest.mark.parametrize("block_size", [7, 100])
+def test_output_does_not_depend_on_block_size(block_size: int) -> None:
+    """Whole blocks and a trailing partial block write what single steps write."""
+    expected, actual = _logged_arrays(1), _logged_arrays(block_size)
+    assert actual.keys() == expected.keys()
+    for name, array in expected.items():
+        if np.issubdtype(array.dtype, np.floating):
+            # A block is compiled as one program, so floats may differ by rounding.
+            npt.assert_allclose(
+                actual[name], array, rtol=1e-12, atol=1e-12, err_msg=name
+            )
+        else:
+            npt.assert_array_equal(actual[name], array, err_msg=name)
+    assert max(len(array) for array in expected.values() if array.ndim) == 11
 
 
 def test_replicas_get_independent_momenta(monkeypatch: pytest.MonkeyPatch) -> None:
