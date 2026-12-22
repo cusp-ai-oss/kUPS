@@ -84,3 +84,46 @@ def test_builder_rejects_mismatched_cell_count() -> None:
 
     with pytest.raises(ValueError, match="cell vectors"):
         relax_state_from_particles_and_cell(particles, jax.tree.map(stack_twice, cell))
+
+
+def test_relax_and_streaming_preserve_charge_and_spin() -> None:
+    from kups.application.relaxation.data import relax_state_from_ase
+    from kups.application.relaxation.streaming import payload_from_structures
+
+    atoms = ase.Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[10, 10, 10])
+    atoms.info.update(charge=-1, spin=2)
+    _, systems = relax_state_from_ase(atoms)
+    npt.assert_array_equal(systems.data.total_charge, [-1])
+    npt.assert_array_equal(systems.data.spin_multiplicity, [2])
+
+    p, cell, _ = particles_from_ase(atoms)
+    payload = payload_from_structures(
+        [(p, cell), (p, cell)],
+        capacity=2,
+        species=sorted(p.data.labels.keys),
+        ordinals=[0, 1],
+        total_charge=jnp.array([0, 2]),
+        spin_multiplicity=jnp.array([1, 3]),
+    )
+    npt.assert_array_equal(payload.systems.total_charge, [0, 2])
+    npt.assert_array_equal(payload.systems.spin_multiplicity, [1, 3])
+
+
+def test_streaming_distinguishes_missing_and_explicit_spin() -> None:
+    from kups.application.relaxation.streaming import payload_from_structures
+    from kups.potential.mliap.inputs import model_charge_and_spin
+
+    particles, cell, _ = particles_from_ase(ase.Atoms("H", cell=[10, 10, 10]))
+    payload = payload_from_structures(
+        [(particles, cell)] * 3,
+        2,
+        particles.data.labels.keys,
+        [0, 1, 2],
+        total_charge=[None, -1, 2],
+        spin_multiplicity=[None, 1, 0],
+    )
+    systems = Table.arange(payload.systems, label=SystemId)
+    for default in (0, 1):
+        charge, spin = model_charge_and_spin(systems, default)
+        npt.assert_array_equal(charge, [0, -1, 2])
+        npt.assert_array_equal(spin, [default, 1, 0])

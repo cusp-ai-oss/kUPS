@@ -38,6 +38,7 @@ import torch  # pyright: ignore[reportMissingImports]
 
 from kups.core import units
 from kups.core.units import catalog as u
+from kups.potential.mliap.inputs import UMATaskName
 from kups.potential.mliap.torch.interface import (
     TorchMliap,
     lattice_gradient_from_virial,
@@ -46,7 +47,6 @@ from kups.potential.mliap.torch.interface import (
 __all__ = ["UMAInferenceSettings", "UMAModule", "UMATaskName", "load_uma"]
 
 
-type UMATaskName = Literal["omat", "omol", "oc20", "odac", "omc"]
 type UMAInferenceSettings = Literal["default", "turbo", "turbo_f64"]
 
 
@@ -93,7 +93,7 @@ class UMAModule(torch.nn.Module):
         # PredictUnit is not an nn.Module; keep as plain attribute so
         # ``module.to(device)`` does not try to traverse it.
         self.predict_unit = predict_unit
-        self.task_name = str(task_name)
+        self.task_name = task_name
         self.compute_cell_gradients = compute_cell_gradients
 
     @override
@@ -124,11 +124,10 @@ class UMAModule(torch.nn.Module):
         edge_index = input["edge_index"].to(dtype=torch.int64)
         cell_offsets = -input["cell_offsets"].to(dtype=inf_dtype)
         pbc = input["pbc"]
-        charge = input["charge"].to(dtype=inf_dtype)
-        spin = input["spin"].to(dtype=inf_dtype)
-
         n_atoms = pos.shape[0]
         n_sys = cell.shape[0]
+        charge = input["charge"].to(dtype=inf_dtype)
+        spin = input["spin"].to(dtype=inf_dtype)
 
         # ``TorchModuleWrapper._get_output_info`` probes with all-zero species.
         # Turbo mode merges MOLE experts for the composition of the first real
@@ -148,6 +147,9 @@ class UMAModule(torch.nn.Module):
                     n_sys, 3, 3, dtype=out_dtype, device=dev
                 )
             return result
+
+        if self.task_name == "omol" and bool((spin < 1).any().item()):
+            raise ValueError("omol requires spin_multiplicity >= 1.")
 
         # ``_lazy_init`` prepares the model on cpu before moving it to its
         # device, so the first call needs cpu data or the MOLE merge mixes cuda
@@ -310,5 +312,6 @@ def load_uma(
     return TorchMliap.from_module(
         module,
         cutoff=cutoff,
+        default_spin=int(task_name == "omol"),
         compute_cell_gradients=compute_cell_gradients,
     )

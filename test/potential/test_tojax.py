@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import zipfile
+from itertools import product
 
 import jax
 import jax.numpy as jnp
@@ -23,13 +24,23 @@ from kups.core.lens import lens
 from kups.core.neighborlist import AllDenseNearestNeighborList
 from kups.core.potential import PotentialOut
 from kups.core.result import as_result_function
-from kups.core.typing import ExclusionId, InclusionId, ParticleId, SystemId
+from kups.core.typing import (
+    UNSPECIFIED_SPIN,
+    ExclusionId,
+    InclusionId,
+    ParticleId,
+    SystemId,
+)
 from kups.core.units import testing
 from kups.core.utils.jax import astype_floating, dataclass
 from kups.core.utils.kahan import KahanSummand
 from kups.core.utils.msgpack import serialize as msgpack_serialize
 from kups.potential.common.energy import PotentialFromEnergy
-from kups.potential.mliap.tojax import TojaxedMliap, make_tojaxed_potential
+from kups.potential.mliap.tojax import (
+    TojaxedMliap,
+    UMATaskName,
+    make_tojaxed_potential,
+)
 from test.units import EV, A, as_length
 
 # --- Data structures ---
@@ -62,13 +73,17 @@ class State:
 # --- Mock helpers ---
 
 
-def _make_mock_exported() -> tuple[export.Exported, list]:
+def _make_mock_exported(
+    fn=None,
+) -> tuple[export.Exported, list]:
     """Create a mock Jaxified exported function with symbolic shapes."""
     mock_params = [np.array(1.0, dtype=np.float32)]
 
-    @jax.jit
-    def mock_fn(params: list[jax.Array], x: dict[str, jax.Array]) -> jax.Array:
-        return jnp.sum(x["pos"] ** 2) * params[0] * jnp.ones_like(x["charge"])
+    if fn is None:
+
+        @jax.jit
+        def fn(params: list[jax.Array], x: dict[str, jax.Array]) -> jax.Array:
+            return jnp.sum(x["pos"] ** 2) * params[0] * jnp.ones_like(x["charge"])
 
     concrete: dict[str, np.ndarray] = {
         "pos": np.zeros((4, 3), dtype=np.float32),
@@ -95,7 +110,7 @@ def _make_mock_exported() -> tuple[export.Exported, list]:
     specs = export.symbolic_args_specs(
         (mock_params, concrete), shapes_specs=(None, shapes)
     )
-    exported = export.export(mock_fn)(*specs)
+    exported = export.export(fn)(*specs)
     return exported, mock_params
 
 
@@ -233,3 +248,97 @@ class TestJaxifiedEnergy:
 class TestMakeJaxifiedPotential:
     def test_returns_potential_from_energy(self, potential):
         assert isinstance(potential, PotentialFromEnergy)
+
+
+@dataclass
+class ChargedSystem:
+    cell: Cell
+    total_charge: Array
+    spin_multiplicity: Array
+
+
+@dataclass
+class ChargedState:
+    particles: Table[ParticleId, AtomData]
+    systems: Table[SystemId, ChargedSystem]
+    neighborlist: AllDenseNearestNeighborList
+
+
+@pytest.fixture(scope="module")
+def uma_potentials(tmp_path_factory):
+    from kups.application.potential.filter import POSITIONS_ONLY
+    from kups.application.simulations.potentials import TojaxPotentialConfig
+    from kups.core.lens import identity_lens
+
+    @jax.jit
+    def charge_spin_fn(params: list[jax.Array], x: dict[str, jax.Array]) -> jax.Array:
+        return params[0] * (10.0 * x["charge"] + x["spin"])
+
+    exported, params = _make_mock_exported(charge_spin_fn)
+    zip_path = tmp_path_factory.mktemp("uma") / "omol.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("model.jax", exported.serialize(vjp_order=1))
+        zf.writestr("metadata.json", json.dumps({"cutoff": 5.0}))
+        zf.writestr("params.msgpack", msgpack_serialize(params))
+
+    def build(task_name: UMATaskName | None):
+        potential, _ = TojaxPotentialConfig(
+            model_path=zip_path, task_name=task_name
+        ).build(
+            identity_lens(ChargedState),
+            POSITIONS_ONLY,
+            neighborlist_factory=lambda s, _: s.neighborlist,
+        )
+        return as_result_function(potential)
+
+    return {task: build(task) for task in (None, "omol", "omat")}
+
+
+@pytest.mark.parametrize("system_ids", [(5,), (5, 8)])
+@pytest.mark.parametrize("periodic", list(product((False, True), repeat=3)))
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_systems_share_the_exported_uma_task(
+    uma_potentials, system_ids, periodic, dtype
+):
+    keys = tuple(map(SystemId, system_ids))
+    n = len(keys)
+    atoms = Table(
+        (ParticleId(0), ParticleId(1)),
+        AtomData(
+            positions=as_length(jnp.array([[0, 0, 0], [1, 0, 0]], dtype)),
+            atomic_numbers=jnp.array([1, 1]),
+            system=Index(keys, jnp.array([0, n - 1])),
+            inclusion=Index((InclusionId(0),), jnp.array([0, 0])),
+            exclusion=Index((ExclusionId(0), ExclusionId(1)), jnp.array([0, 1])),
+        ),
+    )
+    vectors = jnp.eye(3, dtype=dtype)[None].repeat(n, 0) * 10.0
+    cell = Cell.from_pbc(TriclinicFrame.from_matrix(as_length(vectors)), periodic)
+    systems = Table(
+        keys,
+        ChargedSystem(
+            cell=cell,
+            total_charge=jnp.array([2, -1])[:n],
+            spin_multiplicity=jnp.array([3, UNSPECIFIED_SPIN])[:n],
+        ),
+    )
+    nl = AllDenseNearestNeighborList(
+        avg_edges=FixedCapacity(8),
+        avg_image_candidates=FixedCapacity(8),
+        cutoffs=Table(keys, as_length(jnp.full(n, 5.0, dtype))),
+    )
+    state = ChargedState(atoms, systems, nl)
+
+    def eval_energy(task_name: UMATaskName | None) -> units.Energy:
+        res = uma_potentials[task_name](state)
+        res.raise_assertion()
+        assert res.value.data.total_energies.keys == keys
+        return res.value.data.total_energies.data
+
+    testing.assert_allclose(
+        eval_energy("omol"), jnp.array([23, -9], dtype)[:n] * EV, EV
+    )
+    testing.assert_allclose(
+        eval_energy("omat"), jnp.array([23, -10], dtype)[:n] * EV, EV
+    )
+    testing.assert_allclose(eval_energy(None), jnp.zeros(n, dtype) * EV, EV)

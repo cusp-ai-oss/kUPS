@@ -71,6 +71,8 @@ class _IdentityGradModel:
     (pre-sort) positions exactly iff the sort permutation is inverted correctly.
     """
 
+    default_spin = 0
+
     def call(self, input: dict[str, Array]) -> dict[str, Array]:
         n_sys = input["cell"].shape[0]
         return {
@@ -226,3 +228,57 @@ def test_input_without_atoms_gives_zeros_without_a_model_call(
     assert ("cell_gradients" in out) == compute_cell_gradients
     if compute_cell_gradients:
         assert out["cell_gradients"].tolist() == [[[0.0] * 3] * 3] * 3
+
+
+@pytest.mark.skipif(
+    jax.default_backend() != "gpu", reason="The Torch callback needs a GPU stream"
+)
+@pytest.mark.parametrize("default_spin", [0, 1])
+def test_torch_mliap_preserves_system_keys_and_forwards_charge_spin(default_spin):
+    from kups.core.lens import bind
+    from kups.core.typing import UNSPECIFIED_SPIN
+    from test.units import EV
+
+    class _ChargeSpinEnergy(torch.nn.Module):
+        def forward(self, inp):
+            pos = inp["pos"]
+            return {
+                "energy": 10.0 * inp["charge"].to(pos) + inp["spin"].to(pos),
+                "position_gradients": torch.zeros_like(pos),
+            }
+
+    @dataclass
+    class ChargedSystems:
+        cell: PeriodicCell
+        total_charge: Array
+        spin_multiplicity: Array
+
+    graph, _ = _interleaved_graph()
+    keys = tuple(map(SystemId, (7, 9, 11)))
+    systems = Table(
+        keys,
+        ChargedSystems(
+            cell=graph.systems.data.cell,
+            total_charge=jnp.array([2, -1, 0]),
+            spin_multiplicity=jnp.array([3, UNSPECIFIED_SPIN, 1]),
+        ),
+    )
+    particles = bind(graph.particles, lambda p: p.data.system).set(
+        Index(keys, graph.particles.data.system.indices_in(graph.systems.keys))
+    )
+    model = TorchMliap.from_module(
+        _ChargeSpinEnergy(), 5.0 * A, default_spin=default_spin
+    )
+    out = torch_mliap_model_fn(
+        GraphPotentialInput(model, HyperGraph(particles, systems, graph.edges))
+    )
+    assert out.data.total_energies.keys == keys
+    assert out.data.gradients.cell.keys == keys
+    testing.assert_allclose(
+        out.data.total_energies.data,
+        jnp.array([23.0, -10.0 + default_spin, 1.0]) * EV,
+        EV,
+    )
+    testing.assert_allclose(
+        out.data.gradients.cell.data.vectors, jnp.zeros((3, 3, 3)) * FORCE, FORCE
+    )

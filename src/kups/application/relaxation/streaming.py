@@ -35,7 +35,12 @@ from kups.application.relaxation.simulation import (
     OptInit,
     make_relax_step,
 )
-from kups.application.utils.particles import Particles, default_exclusion
+from kups.application.utils.particles import (
+    Particles,
+    SystemIntInput,
+    charge_and_spin,
+    default_exclusion,
+)
 from kups.application.utils.propagate import make_cycle_function, run_simulation_cycles
 from kups.core import units
 from kups.core.assertion import runtime_assert
@@ -246,6 +251,9 @@ def payload_from_structures(
     capacity: int,
     species: Sequence[Label],
     ordinals: Sequence[int],
+    *,
+    total_charge: SystemIntInput = None,
+    spin_multiplicity: SystemIntInput = None,
 ) -> RelaxPayload:
     """Pack host structures into payload rows (leading axis ``len(structures)``).
 
@@ -264,6 +272,22 @@ def payload_from_structures(
             triangular, its particles are not one complete system, it has more
             atoms than ``capacity``, or it has a label outside ``species``.
     """
+    charges, spins = charge_and_spin(
+        len(structures),
+        total_charge=total_charge,
+        spin_multiplicity=spin_multiplicity,
+    )
+    return _pack(structures, capacity, species, ordinals, charges, spins)
+
+
+def _pack(
+    structures: Sequence[Structure],
+    capacity: int,
+    species: Sequence[Label],
+    ordinals: Sequence[int],
+    charges: Array,
+    spins: Array,
+) -> RelaxPayload:
     if not structures:
         raise ValueError("Need at least one structure to pack.")
     vocabulary = tuple(species)
@@ -334,7 +358,10 @@ def payload_from_structures(
 
     # Canonical (strong) dtypes: a weakly typed leaf would change the compiled
     # signature of the state once it is installed in a slot.
-    return jax.tree.map(strong_dtype, tree_concat(*rows))
+    payload = jax.tree.map(strong_dtype, tree_concat(*rows))
+    return bind(
+        payload, lambda p: (p.systems.total_charge, p.systems.spin_multiplicity)
+    ).set((charges, spins))
 
 
 def idle_payload(
@@ -630,6 +657,8 @@ def run_streaming_relax[OptState](
     config: RelaxRunConfig,
     *,
     neighborlist_multiplier: float = 1.5,
+    total_charge: SystemIntInput = None,
+    spin_multiplicity: SystemIntInput = None,
 ) -> StreamingRelaxState[OptState]:
     """Relax ``structures`` in ``config.batch_size`` slots, logging every step.
 
@@ -652,6 +681,8 @@ def run_streaming_relax[OptState](
         gradient: Relaxation filter selecting the optimizer DOFs.
         config: Run configuration.
         neighborlist_multiplier: Headroom of the neighbor-list buffers.
+        total_charge: Integer total charge per structure, defaulting to 0.
+        spin_multiplicity: Spin multiplicity per structure, or None for the model default.
 
     Returns:
         The final state, with every slot idle.
@@ -659,6 +690,11 @@ def run_streaming_relax[OptState](
     Raises:
         ValueError: If ``structures`` cannot be packed into one stream.
     """
+    charges, spins = charge_and_spin(
+        len(structures),
+        total_charge=total_charge,
+        spin_multiplicity=spin_multiplicity,
+    )
     state_lens = identity_lens(StreamingRelaxState[OptState])
     capacity = max(len(particles) for particles, _ in structures)
     species = sorted(
@@ -712,8 +748,13 @@ def run_streaming_relax[OptState](
         for flagged in np.asarray(requested.data):
             if flagged and ordinal < len(structures):
                 rows.append(
-                    payload_from_structures(
-                        [structures[ordinal]], capacity, species, [ordinal]
+                    _pack(
+                        [structures[ordinal]],
+                        capacity,
+                        species,
+                        [ordinal],
+                        charges[ordinal : ordinal + 1],
+                        spins[ordinal : ordinal + 1],
                     )
                 )
                 ordinal += 1
