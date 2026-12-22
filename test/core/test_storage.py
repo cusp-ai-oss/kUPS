@@ -755,3 +755,54 @@ class TestBatchedLogging:
             npt.assert_array_equal(every, initial + np.arange(6)[:, None])
             for step in (0, 2, 5):
                 npt.assert_array_equal(picked[step], initial + step)
+
+    def test_device_batch_with_host_view_and_swmr_chunk_flush(self, temp_file: str):
+        """Device StateBatch with compile_views=False transfers to host for custom views,
+        and completed chunks are flushed for live SWMR readers."""
+        chunk_frames = 4
+        n_elem = 64
+        total_steps = 10
+        compression = Compression(target_chunk_bytes=chunk_frames * n_elem * 8)
+
+        def host_view(sample: NDArray[np.float64]) -> NDArray[np.float64]:
+            assert isinstance(sample, np.ndarray)
+            return sample * 2.0
+
+        initial = jnp.arange(n_elem, dtype=jnp.float64)
+        config = {
+            "raw": WriterGroupConfig(identity, EveryNStep(1), compression=compression),
+            "scaled": WriterGroupConfig(
+                host_view, EveryNStep(1), compression=compression
+            ),
+        }
+        expected = np.asarray(initial) + np.arange(total_steps)[:, None]
+
+        with HDF5StorageWriter(
+            temp_file,
+            config,
+            np.asarray(initial),
+            total_steps=total_steps,
+            compile_views=False,
+        ) as writer:
+            assert writer._file is not None
+            _, _, rdcc_nbytes, _ = writer._file.id.get_access_plist().get_cache()
+            assert rdcc_nbytes >= chunk_frames * n_elem * 8
+
+            # Cross the first chunk boundary (frame 4) and drain background queue.
+            writer.log_batch(StateBatch.from_states([initial + i for i in range(5)]), 0)
+            assert writer._bg_writer is not None
+            writer._bg_writer.data_queue.join()
+            with h5py.File(temp_file, "r", libver="latest", swmr=True) as reader:
+                ds = _array_dataset(reader["group['raw']"])  # type: ignore[arg-type]
+                ds.refresh()
+                npt.assert_array_equal(ds[:chunk_frames], expected[:chunk_frames])
+
+            writer.log_batch(
+                StateBatch.from_states([initial + i for i in range(5, total_steps)]), 5
+            )
+
+        with HDF5StorageReader(temp_file) as reader:
+            npt.assert_array_equal(reader.focus_group("group['raw']")[:], expected)
+            npt.assert_array_equal(
+                reader.focus_group("group['scaled']")[:], expected * 2.0
+            )

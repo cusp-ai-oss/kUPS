@@ -92,7 +92,7 @@ def run_sampled_cycles[State, Sample](
                 raise RuntimeError(
                     "Failed to resolve sampled cycles after multiple attempts"
                 )
-            logger.log_batch(jax.device_get(samples), start)
+            logger.log_batch(samples, start)
     return state
 
 
