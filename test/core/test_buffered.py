@@ -132,6 +132,14 @@ class TestSanitization:
         npt.assert_array_equal(buf.data.values[1], [0.0, 0.0])
         npt.assert_array_equal(buf.data.values[0], [1.0, 1.0])
 
+    def test_placeholder_leaves_skip_validation(self) -> None:
+        data = _td([10.0, 20.0, 30.0], [True, False, True])
+        buf = Buffered(("a", "b", "c"), data, _view)
+
+        assert jax.tree.map(lambda x: x.shape, buf).data.values == (3,)
+        assert jax.tree.map(lambda x: None, buf).data.values is None
+        jax.jit(lambda b: b.data.values).lower(buf)
+
 
 _jit_select_free = jax.jit(lambda buf, n: buf.select_free(n), static_argnames="n")
 

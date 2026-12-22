@@ -436,7 +436,8 @@ class Table(Batched, Generic[TKey, TData]):
             def take_row(x: Array) -> Array:
                 return x[i]
 
-            return tree_map(take_row, self.data)
+            with no_post_init():
+                return tree_map(take_row, self.data)
 
         yield from ((key, data_slice(i)) for i, key in enumerate(self.keys))
 
