@@ -19,7 +19,6 @@ import jax.numpy as jnp
 from kups.core import units
 from kups.core.capacity import Capacity
 from kups.core.data import Index, Table
-from kups.core.lens import bind
 from kups.core.neighborlist.compact import MaskOnlyCompactor, ReduceCompactor
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.masks import (
@@ -36,46 +35,33 @@ from kups.core.neighborlist.types import (
     NeighborListSystems,
     PipelineContext,
 )
+from kups.core.neighborlist.verlet import FollowWrapsSelector, SkinReference
 from kups.core.typing import ParticleId, SystemId
-from kups.core.utils.jax import dataclass, field, jit
+from kups.core.utils.jax import dataclass, jit
 
 
 @dataclass
 class PrecomputedEdgesSelector:
-    """Selector that wraps precomputed ``Edges`` for both refine variants.
+    """Selector that returns precomputed ``Edges`` with the shifts they carry.
 
     Precomputed edges index ``keys``, or for a bipartite ``queries`` call the
     union of ``keys`` and ``queries``, matching the neighbor-list convention.
 
     Attributes:
         candidates: Precomputed edges.
-        recompute_mic_shifts: When ``True``, drop the precomputed shifts and
-            recompute minimum-image shifts on the current positions
-            (``RefineCutoffNeighborList`` — the precomputed shifts may be
-            stale relative to the current cell). When ``False``, reuse
-            ``candidates.shifts`` directly (``RefineMaskNeighborList``).
-            ``is_minimum_image`` is always all-True (no image replication).
     """
 
     candidates: Edges[Literal[2]]
-    recompute_mic_shifts: bool = field(static=True, default=False)
 
     def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
         edges = Edges(
             self.candidates.indices.update_labels(ctx.edge_keys),
             self.candidates.shifts,
         )
-        batch = CandidateBatch(
+        return CandidateBatch(
             edges=edges,
             is_minimum_image=jnp.ones((len(self.candidates),), dtype=bool),
         )
-        if not self.recompute_mic_shifts:
-            return batch
-        key, query = ctx.endpoints(batch)
-        shifts = ctx.systems.data.cell.minimum_image_shifts(
-            key.positions - query.positions
-        )
-        return bind(batch, lambda b: b.edges.shifts).set(shifts[:, None])
 
 
 def _resolve_precomputed_inputs(
@@ -189,37 +175,39 @@ class RefineCutoffNeighborList:
     then refine for each potential with its specific cutoff (e.g., Lennard-Jones
     at 10 Å, Coulomb at 15 Å).
 
+    Candidates keep their periodic images: each stored shift follows the wraps
+    of its particles since ``reference``, so a base list with several images
+    of a pair returns each of them once. Particles may have moved by less than
+    half a cell since ``reference``.
+
     Attributes:
         candidates: Precomputed edges to refine (should be conservative/over-inclusive).
+        reference: Positions and cells that ``candidates`` were computed from.
         avg_edges: Capacity for output edge array.
         cutoffs: Per-system cutoff distances used by this refinement.
-
-    Use cases:
-        - Multiple potentials sharing one neighbor list with different cutoffs
-        - Multi-stage neighbor list construction (coarse then fine)
-        - Adaptive cutoffs that change during simulation
-        - Using a static "super" neighbor list with varying actual cutoffs
 
     Example:
         ```python
         # Compute base neighbor list once with maximum cutoff
         max_cutoff = 15.0 * u.angstrom  # Maximum of all potential cutoffs
         base_edges = base_nl(particles, cells)
+        reference = SkinReference(particles.data.positions, cells.data.cell)
 
         # Share across potentials with different cutoffs
         lj_nl = RefineCutoffNeighborList(
-            candidates=base_edges, avg_edges=cap1, cutoffs=lj_cutoffs
+            base_edges, reference, avg_edges=cap1, cutoffs=lj_cutoffs
         )
         lj_edges = lj_nl(particles, cells)  # LJ cutoff
 
         coulomb_nl = RefineCutoffNeighborList(
-            candidates=base_edges, avg_edges=cap2, cutoffs=coulomb_cutoffs
+            base_edges, reference, avg_edges=cap2, cutoffs=coulomb_cutoffs
         )
         coulomb_edges = coulomb_nl(particles, cells)  # Coulomb cutoff
         ```
     """
 
     candidates: Edges[Literal[2]]
+    reference: SkinReference
     avg_edges: Capacity[int]
     cutoffs: Table[SystemId, units.Length]
 
@@ -260,9 +248,7 @@ class RefineCutoffNeighborList:
         )
         cutoffs = Table.broadcast_to(self.cutoffs, systems)
         pipeline = Pipeline[Literal[2]](
-            selector=PrecomputedEdgesSelector(
-                self.candidates, recompute_mic_shifts=True
-            ),
+            selector=FollowWrapsSelector(self.candidates, self.reference),
             masks=(
                 InBoundsMask(),
                 InclusionMatchMask(),

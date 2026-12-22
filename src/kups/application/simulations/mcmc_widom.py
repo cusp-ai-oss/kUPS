@@ -39,11 +39,11 @@ from kups.application.potential.classical.lennard_jones import (
     make_lennard_jones_tail_correction_from_state,
 )
 from kups.application.simulations.mcmc_rigid import (
-    EwaldConfig,
     LJConfig,
     MCMCStateBase,
     MCMCStateUpdate,
 )
+from kups.application.simulations.potentials import EwaldConfig
 from kups.application.utils.propagate import (
     make_cycle_function,
     run_simulation_cycles,

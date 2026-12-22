@@ -75,11 +75,13 @@ class MdState:
 
 The state structurally satisfies `IsMdState` and carries no force-field field; parameters are bound into the potential at construction. Both tables carry relational data via typed foreign-key indices. `neighborlist_params` is resized by the retry loop on overflow.
 
-**Wiring potential and propagator.** The `potential` config builds the potential directly with its parameters, given a state lens and the gradient filter; factories fan the lens out to the fields they need.
+**Wiring potential and propagator.** The `potential` config builds the potential directly with its parameters, given a state lens, the gradient filter and the loaded particles and systems (see below); factories fan the lens out to the fields they need.
 
 ```python
 state_lens = identity_lens(MdState)
-potential, cutoff = config.potential.build(state_lens, POSITIONS_AND_CELL)
+potential, cutoff = config.potential.build(
+    state_lens, POSITIONS_AND_CELL, particles, systems
+)
 evaluate_forces, propagator = make_md_propagator(
     state_lens, config.md.integrator, potential
 )
