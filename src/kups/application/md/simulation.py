@@ -6,6 +6,8 @@
 import logging
 from typing import Any, Protocol
 
+import jax
+import numpy as np
 from jax import Array
 
 from kups.application.md.data import (
@@ -14,11 +16,10 @@ from kups.application.md.data import (
     MDSystems,
 )
 from kups.application.md.integrators import make_md_step_from_state
-from kups.application.md.logging import MDLoggedData
+from kups.application.md.logging import InitData, MDLoggedData, MDStepData
 from kups.application.utils.propagate import (
-    make_cycle_function,
-    run_simulation_cycles,
-    run_warmup_cycles,
+    make_sampled_cycle_function,
+    run_sampled_cycles,
 )
 from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell
@@ -41,14 +42,14 @@ from kups.core.potential import (
     PotentialOut,
 )
 from kups.core.propagator import (
-    LoopPropagator,
     Propagator,
     ResetOnErrorPropagator,
     SequentialPropagator,
     step_counter_propagator,
 )
-from kups.core.storage import HDF5StorageWriter
+from kups.core.storage import EveryNStep, HDF5StorageWriter, Once, WriterGroupConfig
 from kups.core.typing import IsState, ParticleId, SystemId
+from kups.core.utils.functools import identity
 from kups.core.utils.jax import key_chain
 from kups.md.integrators import Integrator
 
@@ -174,18 +175,39 @@ def run_md[State: IsMdState](
         Final simulation state after production run.
     """
     chain = key_chain(key)
-    # Check assertions after each step during warmup cycles
-    cycle_fn = make_cycle_function(propagator)
+    cycle_fn = make_sampled_cycle_function(propagator, MDStepData.from_state)
     logging.info("Warmup")
-    state = run_warmup_cycles(next(chain), cycle_fn, state, config.num_warmup_steps)
+    state = run_sampled_cycles(
+        next(chain),
+        cycle_fn,
+        state,
+        config.num_warmup_steps,
+        TqdmLogger(config.num_warmup_steps),
+        config.block_size,
+    )
 
     logging.info("Starting MD simulation")
-    # Each cycle fuses block_size steps into one dispatch and saves its final frame, so the
-    # trajectory keeps num_steps // block_size frames (block_size=1 = one step per cycle).
-    cycle_fn = make_cycle_function(LoopPropagator(propagator, config.block_size))
-    num_cycles = config.num_steps // config.block_size
-    logger = CompositeLogger(
-        TqdmLogger(num_cycles),
-        HDF5StorageWriter(config.out_file, MDLoggedData(), state, num_cycles),
+    # The initial snapshot must outlive donation of the simulation buffers.
+    init = jax.tree.map(np.copy, jax.device_get(InitData.from_state(state)))
+    logged_data = MDLoggedData(
+        init=WriterGroupConfig(lambda _: init, Once()),
+        step=WriterGroupConfig(identity, EveryNStep(1)),
     )
-    return run_simulation_cycles(next(chain), cycle_fn, state, num_cycles, logger)
+    logger = CompositeLogger[MDStepData](
+        TqdmLogger(config.num_steps),
+        HDF5StorageWriter(
+            config.out_file,
+            logged_data,
+            MDStepData.from_state(state),
+            config.num_steps,
+            compile_views=False,
+        ),
+    )
+    return run_sampled_cycles(
+        next(chain),
+        cycle_fn,
+        state,
+        config.num_steps,
+        logger,
+        config.block_size,
+    )
