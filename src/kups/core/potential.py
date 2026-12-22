@@ -337,6 +337,15 @@ def sum_potentials[State, Gradients, Hessians, StatePatch: Patch[Any]](
     return SummedPotential(potentials)
 
 
+def summed_terms[State, Gradients, Hessians, StatePatch: Patch[Any]](
+    potential: Potential[State, Gradients, Hessians, StatePatch],
+) -> list[Potential[State, Gradients, Hessians, StatePatch]]:
+    """List the terms of nested sums in summation order."""
+    if isinstance(potential, SummedPotential):
+        return [term for child in potential.potentials for term in summed_terms(child)]
+    return [potential]
+
+
 @dataclass
 class ScaledPotential[State, Gradients, Hessians, StatePatch: Patch[Any]](
     Potential[State, Gradients, Hessians, StatePatch]

@@ -33,8 +33,8 @@ from kups.application.relaxation.streaming import (
     run_streaming_relax,
 )
 from kups.application.simulations.potentials import (
+    InputFreePotentialConfig,
     MaceConfig,
-    PotentialConfig,
     UmaConfig,
 )
 from kups.application.utils.particles import particles_from_ase
@@ -57,7 +57,7 @@ class Config(BaseModel):
     """Top-level configuration for a structure relaxation run."""
 
     run: RelaxRunConfig
-    potential: PotentialConfig
+    potential: InputFreePotentialConfig
     inp_files: tuple[str | Path, ...]
 
 
