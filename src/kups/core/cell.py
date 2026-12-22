@@ -1117,12 +1117,12 @@ class OrthogonalFrame(LinearFrame, Sliceable):
     @property
     @override
     def vectors(self) -> units.Length:
-        return self.lengths[..., :, None] * jnp.eye(3)
+        return self.lengths[..., :, None] * jnp.eye(3, dtype=self.lengths.dtype)
 
     @property
     @override
     def inverse_vectors(self) -> units.Wavenumber:
-        return (1.0 / self.lengths)[..., :, None] * jnp.eye(3)
+        return (1.0 / self.lengths)[..., :, None] * jnp.eye(3, dtype=self.lengths.dtype)
 
     @property
     @override

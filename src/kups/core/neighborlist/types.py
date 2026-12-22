@@ -61,7 +61,7 @@ class FractionalPoints(
 ):
     """Particle data inside a pipeline, in fractional positions.
 
-    [`_prepare`][kups.core.neighborlist.pipeline._prepare] converts the
+    [`prepare_context`][kups.core.neighborlist.pipeline.prepare_context] converts the
     real-space positions a neighbor list is called with into cell-relative
     coordinates, so every phase behind it -- selector, masks, compactor,
     postprocessors -- reads dimensionless positions.
@@ -168,7 +168,7 @@ class PipelineContext:
 
     Positions in ``keys`` and optional ``queries`` are in **fractional**
     coordinates (transformed by
-    [`_prepare`][kups.core.neighborlist.pipeline._prepare]).
+    [`prepare_context`][kups.core.neighborlist.pipeline.prepare_context]).
 
     Edges index ``keys``, or for bipartite queries the union of ``keys`` and
     ``queries``, whose particle ids must then be disjoint.

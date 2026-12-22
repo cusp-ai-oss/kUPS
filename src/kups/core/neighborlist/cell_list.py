@@ -23,6 +23,7 @@ from kups.core.neighborlist.common import (
     num_cells,
     replicate_for_images,
 )
+from kups.core.neighborlist.cuda import cuda_edges, supports_cuda
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.neighborlist.types import (
@@ -153,20 +154,14 @@ class IsCellListParams(Protocol):
     def avg_image_candidates(self) -> int: ...
 
 
-def _cell_list_subselect(
+def _cell_segments(
     keys: Table[ParticleId, FractionalPoints],
     queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
     cutoffs: units.Length,
     max_num_cells: Capacity[int],
-    max_num_candidates: Capacity[int],
-    promise_unique_cells: bool = False,
-) -> Candidates:
-    if keys.size == 0 or queries.size == 0:
-        return Candidates(
-            Index(keys.keys, jnp.zeros(0, int), _cls=keys.cls),
-            Index(queries.keys, jnp.zeros(0, int), _cls=queries.cls),
-        )
+    promise_unique_cells: bool,
+) -> tuple[Array, Array, int]:
     bins = num_cells(systems.data, cutoffs)
     max_num_cells = max_num_cells.generate_assertion(bins.prod(axis=-1).max())
 
@@ -182,7 +177,7 @@ def _cell_list_subselect(
 
     key_hashes = assign(keys.data)
     query_cells = neighbor_cells(
-        assign(queries.data),
+        key_hashes if queries is keys else assign(queries.data),
         bins,
         max_num_cells.size,
         systems.data.cell,
@@ -190,11 +185,31 @@ def _cell_list_subselect(
         promise_unique=promise_unique_cells,
     )
 
+    return key_hashes, query_cells, bins.shape[0] * max_num_cells.size
+
+
+def _cell_list_subselect(
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
+    systems: Table[SystemId, NeighborListSystems],
+    cutoffs: units.Length,
+    max_num_cells: Capacity[int],
+    max_num_candidates: Capacity[int],
+    promise_unique_cells: bool = False,
+) -> Candidates:
+    if keys.size == 0 or queries.size == 0:
+        return Candidates(
+            Index(keys.keys, jnp.zeros(0, int), _cls=keys.cls),
+            Index(queries.keys, jnp.zeros(0, int), _cls=queries.cls),
+        )
+    key_hashes, query_cells, num_segments = _cell_segments(
+        keys, queries, systems, cutoffs, max_num_cells, promise_unique_cells
+    )
     selection_result = subselect(
         key_hashes,
         query_cells.ravel(),
         output_buffer_size=max_num_candidates,
-        num_segments=bins.shape[0] * max_num_cells.size,
+        num_segments=num_segments,
     )
     key_idx = Index(keys.keys, selection_result.scatter_idxs, _cls=keys.cls)
     query_idx = Index(
@@ -232,6 +247,17 @@ class CellListSelector:
     max_image_candidates: Capacity[int]
     promise_unique_cells: bool = field(default=False, static=True)
     cache: CellListLookup | None = field(default=None, kw_only=True)
+
+    def segments(self, ctx: PipelineContext) -> tuple[Array, Array, int]:
+        """Group keys by cell and queries by all neighboring cells."""
+        return _cell_segments(
+            ctx.keys,
+            ctx.query_table,
+            ctx.systems,
+            self.cutoffs.data,
+            self.max_cells,
+            self.promise_unique_cells,
+        )
 
     def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
         query = ctx.query_table
@@ -358,6 +384,18 @@ class CellListNeighborList:
         queries: Table[ParticleId, NeighborListPoints] | None = None,
         queried_keys: Index[ParticleId] | None = None,
     ) -> Edges[Literal[2]]:
-        return build_radius_graph(
-            self, keys, systems, queries=queries, queried_keys=queried_keys
-        )
+        def fallback() -> Edges[Literal[2]]:
+            return build_radius_graph(
+                self, keys, systems, queries=queries, queried_keys=queried_keys
+            )
+
+        if (
+            self.cache is None
+            and queries is None
+            and queried_keys is None
+            and supports_cuda(self, keys, systems)
+        ):
+            return jax.lax.platform_dependent(
+                cuda=lambda: cuda_edges(self, keys, systems), default=fallback
+            )
+        return fallback()

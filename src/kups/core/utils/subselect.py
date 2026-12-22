@@ -48,6 +48,16 @@ def offsets_from_counts(counts: Array) -> Array:
     return jnp.cumulative_sum(counts, include_initial=True)[:-1]
 
 
+def segment_ranges(
+    target_ids: Array, segment_ids: Array, num_segments: int
+) -> tuple[Array, Array]:
+    """Start and length of each target's run after a stable segment sort."""
+    counts = bincount(segment_ids, length=num_segments)
+    starts = offsets_from_counts(counts)[target_ids]
+    lengths = counts.at[target_ids].get(mode="fill", fill_value=0)
+    return starts, lengths
+
+
 @jit(static_argnames=("num_segments", "is_sorted"))
 def subselect(
     target_ids: Array,
@@ -73,14 +83,12 @@ def subselect(
     Returns:
         SubselectResult containing scatter_idxs and gather_idxs for indexing operations.
     """
-    num_occurrences = bincount(segment_ids, length=num_segments)
-    target_num_occ = num_occurrences.at[target_ids].get(mode="fill", fill_value=0)
+    starts, target_num_occ = segment_ranges(target_ids, segment_ids, num_segments)
     total_occurrences = jnp.sum(target_num_occ)
     output_buffer_size = output_buffer_size.generate_assertion(total_occurrences)
     # Compute gather indices for extracting matching elements
     gather_idxs = jnp.arange(output_buffer_size.size) + jnp.repeat(
-        offsets_from_counts(num_occurrences)[target_ids]
-        - offsets_from_counts(target_num_occ),
+        starts - offsets_from_counts(target_num_occ),
         target_num_occ,
         total_repeat_length=output_buffer_size.size,
     )

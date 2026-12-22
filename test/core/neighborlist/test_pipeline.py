@@ -1,7 +1,7 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the ``Pipeline`` runner and ``_prepare``."""
+"""Unit tests for the ``Pipeline`` runner and ``prepare_context``."""
 
 from typing import Callable, Literal
 
@@ -23,7 +23,7 @@ from kups.core.neighborlist import (
 )
 from kups.core.neighborlist.compact import MaskOnlyCompactor, ReduceCompactor
 from kups.core.neighborlist.masks import DistanceCutoffMask
-from kups.core.neighborlist.pipeline import Pipeline, _prepare
+from kups.core.neighborlist.pipeline import Pipeline, prepare_context
 from kups.core.neighborlist.postprocess import MirrorPairEdges
 from kups.core.neighborlist.refine import PrecomputedEdgesSelector
 from kups.core.typing import SystemId
@@ -43,7 +43,7 @@ class TestPrepare:
         # In a 10 Å cell, real position 5.0 maps to fractional 0.5.
         lh = make_lh(jnp.array([[5.0, 0.0, 0.0]]) * A, jnp.zeros(1, dtype=int))
         systems, _ = systems_from_lvecs(jnp.eye(3)[None] * 10.0, jnp.array([1.0]))
-        ctx = _prepare(lh, None, systems, None)
+        ctx = prepare_context(lh, None, systems, None)
         npt.assert_allclose(
             np.asarray(ctx.keys.data.positions), np.array([[0.5, 0.0, 0.0]]), atol=1e-6
         )
@@ -54,7 +54,7 @@ class TestPrepare:
             PeriodicCell(TriclinicFrame.from_matrix(jnp.eye(3)[None] * A)),
             jnp.array([1.0]),
         )
-        ctx = _prepare(lh, None, systems, Index(lh.keys, jnp.array([1, 3])))
+        ctx = prepare_context(lh, None, systems, Index(lh.keys, jnp.array([1, 3])))
         npt.assert_array_equal(np.asarray(ctx.queried_keys), np.array([1, 3]))
 
     def test_rejects_rh_and_queried_keys_together(self):
@@ -67,7 +67,7 @@ class TestPrepare:
         with pytest.raises(
             AssertionError, match="cannot combine queries with queried_keys"
         ):
-            _prepare(lh, rh, systems, Index(lh.keys, jnp.array([0, 1])))
+            prepare_context(lh, rh, systems, Index(lh.keys, jnp.array([0, 1])))
 
 
 class TestPipelineComposition:
