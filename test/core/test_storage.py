@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 
 from kups.core.data import Table
 from kups.core.lens import view
+from kups.core.logging import StateBatch
 from kups.core.storage import (
     Compression,
     EveryNStep,
@@ -26,6 +27,7 @@ from kups.core.storage import (
     WriterGroupConfig,
 )
 from kups.core.typing import SystemId
+from kups.core.utils.functools import identity
 from kups.core.utils.jax import dataclass
 
 
@@ -611,3 +613,196 @@ class TestFieldSelection:
             chunks = list(g.read_chunked(4, select=lambda d: d.systems.data.energy))
             assert [c.shape[0] for c in chunks] == [4, 4, 2]
             npt.assert_array_equal(jnp.concatenate(chunks), full_energy)
+
+
+class TestBatchedLogging:
+    @pytest.mark.parametrize("batch_size", [1, 4, 7, 15])
+    @pytest.mark.parametrize("compile_views", [True, False])
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+    def test_log_batch_matches_per_step_log(
+        self,
+        tmp_path,
+        batch_size: int,
+        compile_views: bool,
+        dtype: jnp.dtype,
+    ):
+        """log_batch writes the exact same datasets and actual_steps as per-step log."""
+        total_steps = 11
+        keys = (SystemId(0), SystemId(1))
+
+        def make_state(step: int) -> _SelState:
+            base = jnp.arange(2, dtype=dtype)
+            systems = Table(keys, _Row(energy=base + step, force=base * 0.25 + step))
+            return _SelState(step=_StepStore(systems=systems, volume=base + 10 + step))
+
+        states = [make_state(i) for i in range(total_steps)]
+        if not compile_views:
+            states = [jax.device_get(s) for s in states]
+
+        config = {
+            "init": WriterGroupConfig(view(lambda s: s.step), Once()),
+            "every": WriterGroupConfig(view(lambda s: s.step), EveryNStep(1)),
+            "sparse": WriterGroupConfig(
+                view(lambda s: {"vol": s.step.volume}), EveryNStep(3)
+            ),
+            "raw": WriterGroupConfig(identity, EveryNStep(1)),
+        }
+
+        ref_path = tmp_path / "ref.h5"
+        batch_path = tmp_path / "batch.h5"
+
+        with HDF5StorageWriter(
+            ref_path,
+            config,
+            states[0],
+            total_steps=total_steps,
+            compile_views=compile_views,
+        ) as writer:
+            for i, state in enumerate(states):
+                writer.log(state, i)
+
+        with HDF5StorageWriter(
+            batch_path,
+            config,
+            states[0],
+            total_steps=total_steps,
+            compile_views=compile_views,
+        ) as writer:
+            writer.log_batch(StateBatch.from_states([states[0]])[0:0], 0)
+            for start in range(0, total_steps, batch_size):
+                chunk = StateBatch.from_states(states[start : start + batch_size])
+                writer.log_batch(chunk, start)
+
+        with (
+            HDF5StorageReader(ref_path) as ref,
+            HDF5StorageReader(batch_path) as batched,
+        ):
+            assert (
+                batched.file.attrs["actual_steps"]
+                == ref.file.attrs["actual_steps"]
+                == total_steps
+            )
+            for name in ("init", "every", "sparse", "raw"):
+                key = f"group['{name}']"
+                ref_val = ref.focus_group(key)[...]
+                bat_val = batched.focus_group(key)[...]
+                for a, b in zip(
+                    jax.tree.leaves(ref_val), jax.tree.leaves(bat_val), strict=True
+                ):
+                    npt.assert_array_equal(b, a)
+
+    def test_host_identity_batch_avoids_device_and_single_step_stacking(
+        self, temp_file: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        def fail_stack(_states: object) -> None:
+            pytest.fail("Host batch must not call _stack_leaves")
+
+        def fail_write_block(*_args: object) -> None:
+            pytest.fail("Host batch must write pre-stacked leaves directly")
+
+        monkeypatch.setattr("kups.core.storage._stack_leaves", fail_stack)
+        monkeypatch.setattr(
+            "kups.core.storage.Hdf5ObjWriter.write_block", fail_write_block
+        )
+
+        initial = np.arange(4, dtype=np.float64)
+        batch = StateBatch.from_states([initial + i for i in range(6)])
+        config = WriterGroupConfig(identity, EveryNStep(1))
+        with HDF5StorageWriter(
+            temp_file, config, initial, total_steps=6, compile_views=False
+        ) as writer:
+            writer.log_batch(batch[:3], 0)
+            writer.log_batch(batch[3:], 3)
+
+        with HDF5StorageReader(temp_file) as reader:
+            npt.assert_array_equal(
+                reader.focus_group("group")[:],
+                initial + np.arange(6)[:, None],
+            )
+
+    def test_interleaved_log_and_log_batch_and_non_contiguous_frequency(
+        self, temp_file: str
+    ):
+        class NonContiguous:
+            def should_log(self, step: int) -> bool:
+                return step in (0, 2, 5)
+
+            def leading_shape(self, total_steps: int) -> tuple[int, ...]:
+                del total_steps
+                return (6,)
+
+            def dataset_index(self, step: int) -> int:
+                return step
+
+        initial = np.array([1.0, 2.0])
+        config = {
+            "every": WriterGroupConfig(identity, EveryNStep(1)),
+            "picked": WriterGroupConfig(identity, NonContiguous()),
+        }
+        with HDF5StorageWriter(
+            temp_file, config, initial, total_steps=6, compile_views=False
+        ) as writer:
+            writer.log(initial + 0, 0)
+            writer.log_batch(
+                StateBatch.from_states([initial + 1, initial + 2, initial + 3]), 1
+            )
+            writer.log(initial + 4, 4)
+            writer.log_batch(StateBatch.from_states([initial + 5]), 5)
+
+        with HDF5StorageReader(temp_file) as reader:
+            every = reader.focus_group("group['every']")[...]
+            picked = reader.focus_group("group['picked']")[...]
+            npt.assert_array_equal(every, initial + np.arange(6)[:, None])
+            for step in (0, 2, 5):
+                npt.assert_array_equal(picked[step], initial + step)
+
+    def test_device_batch_with_host_view_and_swmr_chunk_flush(self, temp_file: str):
+        """Device StateBatch with compile_views=False transfers to host for custom views,
+        and completed chunks are flushed for live SWMR readers."""
+        chunk_frames = 4
+        n_elem = 64
+        total_steps = 10
+        compression = Compression(target_chunk_bytes=chunk_frames * n_elem * 8)
+
+        def host_view(sample: NDArray[np.float64]) -> NDArray[np.float64]:
+            assert isinstance(sample, np.ndarray)
+            return sample * 2.0
+
+        initial = jnp.arange(n_elem, dtype=jnp.float64)
+        config = {
+            "raw": WriterGroupConfig(identity, EveryNStep(1), compression=compression),
+            "scaled": WriterGroupConfig(
+                host_view, EveryNStep(1), compression=compression
+            ),
+        }
+        expected = np.asarray(initial) + np.arange(total_steps)[:, None]
+
+        with HDF5StorageWriter(
+            temp_file,
+            config,
+            np.asarray(initial),
+            total_steps=total_steps,
+            compile_views=False,
+        ) as writer:
+            assert writer._file is not None
+            _, _, rdcc_nbytes, _ = writer._file.id.get_access_plist().get_cache()
+            assert rdcc_nbytes >= chunk_frames * n_elem * 8
+
+            # Cross the first chunk boundary (frame 4) and drain background queue.
+            writer.log_batch(StateBatch.from_states([initial + i for i in range(5)]), 0)
+            assert writer._bg_writer is not None
+            writer._bg_writer.data_queue.join()
+            with h5py.File(temp_file, "r", libver="latest", swmr=True) as reader:
+                ds = _array_dataset(reader["group['raw']"])  # type: ignore[arg-type]
+                ds.refresh()
+                npt.assert_array_equal(ds[:chunk_frames], expected[:chunk_frames])
+
+            writer.log_batch(
+                StateBatch.from_states([initial + i for i in range(5, total_steps)]), 5
+            )
+
+        with HDF5StorageReader(temp_file) as reader:
+            npt.assert_array_equal(reader.focus_group("group['raw']")[:], expected)
+            npt.assert_array_equal(
+                reader.focus_group("group['scaled']")[:], expected * 2.0
+            )

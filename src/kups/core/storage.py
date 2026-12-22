@@ -23,8 +23,7 @@ import math
 import pickle
 import queue
 import threading
-from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -38,9 +37,35 @@ import jax.numpy as jnp
 import numpy as np
 
 from kups.core.lens import View
+from kups.core.logging import StateBatch
+from kups.core.utils.functools import identity
 from kups.core.utils.jax import PyTreeDef, jit, no_post_init
 
 type Index = int | slice | EllipsisType | tuple[Index, ...]
+
+
+@dataclass(frozen=True)
+class _SingleWrite:
+    group: int
+    index: Index
+    data: object
+
+
+@dataclass(frozen=True)
+class _BatchWrite:
+    group: int
+    start: int
+    count: int
+    leaves: tuple[jax.Array | np.ndarray, ...]
+    on_device: bool = False
+
+    def to_host(self) -> _BatchWrite:
+        return _BatchWrite(
+            self.group, self.start, self.count, jax.device_get(self.leaves), False
+        )
+
+
+type _WriteItem = _SingleWrite | _BatchWrite
 
 
 class LoggingFrequency(Protocol):
@@ -184,6 +209,26 @@ class Compression:
             kwargs["compression"] = "lzf"
         return kwargs
 
+    def max_chunk_bytes(self, sample: object, leading_dims: tuple[int, ...]) -> int:
+        """Largest chunk size in bytes across all array leaves of ``sample``.
+
+        Args:
+            sample: Sample pytree whose array leaves define dataset shapes and dtypes.
+            leading_dims: Leading (time) dimensions prepended to each leaf shape.
+
+        Returns:
+            Maximum chunk size in bytes, or ``0`` if no leaf is chunked.
+        """
+        max_bytes = 0
+        for tensor in jax.tree.leaves(sample):
+            if isinstance(tensor, (jax.Array, np.ndarray)) and (
+                leading_dims + tensor.shape
+            ):
+                itemsize = np.dtype(tensor.dtype).itemsize
+                chunk_shape = self._chunk_shape(leading_dims, tensor.shape, itemsize)
+                max_bytes = max(max_bytes, math.prod(chunk_shape) * itemsize)
+        return max_bytes
+
     def _chunk_shape(
         self, leading_dims: tuple[int, ...], shape: tuple[int, ...], itemsize: int
     ) -> tuple[int, ...]:
@@ -227,9 +272,32 @@ class GroupWriters[State, Storage](WriterGroupConfig[State, Storage]):
 
     Attributes:
         writer: Writer for this group's datasets.
+        compile_views: True when views are compiled for device inputs.
     """
 
     writer: Hdf5ObjWriter[Storage]
+    compile_views: bool = field(default=True, kw_only=True)
+    _state_structure: jax.tree_util.PyTreeDef | None = field(
+        default=None, kw_only=True, repr=False
+    )
+
+    @cached_property
+    def _batch_view(
+        self,
+    ) -> Callable[[tuple[jax.Array, ...]], tuple[jax.Array, ...]] | None:
+        if (
+            not self.compile_views
+            or self.view is identity
+            or self._state_structure is None
+        ):
+            return None
+        structure = self._state_structure
+        view_fn = self.view
+
+        def apply_one(leaves: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+            return tuple(jax.tree.leaves(view_fn(structure.unflatten(leaves))))
+
+        return jit(jax.vmap(apply_one))
 
     @cached_property
     def batch_size(self) -> int:
@@ -250,6 +318,63 @@ class GroupWriters[State, Storage](WriterGroupConfig[State, Storage]):
         )
         num_frames = min((ds.shape[0] for ds in datasets), default=1)
         return max(1, min(num_frames, _MAX_AUTO_BATCH, target // max(frame_bytes, 1)))
+
+    def extract_one(self, state: State, *, on_host: bool = False) -> Storage:
+        """Extract one step's storage value, moving to host if views are uncompiled.
+
+        Args:
+            state: Single simulation state.
+            on_host: Whether ``state``'s array leaves already reside on the host.
+
+        Returns:
+            Storage pytree returned by this group's view.
+        """
+        if not self.compile_views and not on_host:
+            state = jax.device_get(state)
+        return self.view(state)
+
+    def extract_batch(
+        self, states: StateBatch[State]
+    ) -> tuple[tuple[jax.Array | np.ndarray, ...], bool]:
+        """Extract stacked leaf arrays for every step in ``states``.
+
+        Args:
+            states: Batch of contiguous states to extract from.
+
+        Returns:
+            ``(leaves, on_device)`` where each leaf has leading axis ``len(states)``
+            and ``on_device`` is True when leaves still reside on a JAX device.
+        """
+        all_host = states.is_host
+        if self.view is identity:
+            return states.arrays, not all_host and bool(states.arrays)
+        if (
+            self._batch_view is not None
+            and states.arrays
+            and states.structure == self._state_structure
+            and not all_host
+        ):
+            device_arrays = tuple(jnp.asarray(array) for array in states.arrays)
+            return self._batch_view(device_arrays), True
+        host_states = (
+            jax.device_get(states)
+            if not self.compile_views and not all_host
+            else states
+        )
+        rows = [
+            jax.tree.leaves(self.view(host_states[k])) for k in range(len(host_states))
+        ]
+        if not rows or not rows[0]:
+            return (), False
+        if all(isinstance(leaf, np.ndarray) for row in rows for leaf in row):
+            return (
+                tuple(np.stack(column) for column in zip(*rows, strict=True)),
+                False,
+            )
+        return (
+            tuple(np.asarray(jnp.stack(column)) for column in zip(*rows, strict=True)),
+            False,
+        )
 
 
 @dataclass
@@ -299,9 +424,6 @@ class HDF5StorageWriter[State, WriterConfig]:
         init=False, default=None, repr=False
     )
     _bg_thread: threading.Thread | None = field(init=False, default=None, repr=False)
-    _bg_running: threading.Event = field(
-        init=False, default_factory=threading.Event, repr=False
-    )
     _actual_steps: int = field(init=False, default=0, repr=False)
 
     def __enter__(self) -> Self:
@@ -310,19 +432,27 @@ class HDF5StorageWriter[State, WriterConfig]:
         Returns:
             The writer, for use within the ``with`` block.
         """
-        self._file = h5py.File(self.out_path, "w", libver="latest")
-        self._group_writers = _init_group_writers(
-            self._file,
+        conf_structure, prepared, max_chunk_bytes = _prepare_group_specs(
             self.config,
             self.initial_state,
             self.total_steps,
             compile_views=self.compile_views,
         )
+        file_kwargs: dict[str, Any] = {"libver": "latest"}
+        if max_chunk_bytes > 0:
+            file_kwargs["rdcc_nbytes"] = max_chunk_bytes
+            file_kwargs["rdcc_w0"] = 1.0
+        self._file = h5py.File(self.out_path, "w", **file_kwargs)
+        self._group_writers = _init_group_writers(
+            self._file,
+            self.config,
+            conf_structure,
+            prepared,
+            compile_views=self.compile_views,
+            state_structure=jax.tree_util.tree_structure(self.initial_state),
+        )
         self._file.swmr_mode = True
-        # Start background writer thread
-        self._bg_running = threading.Event()
-        self._bg_running.set()
-        self._bg_writer = BackgroundWriter(self, queue.Queue(), self._bg_running)
+        self._bg_writer = BackgroundWriter(self, queue.Queue())
         self._bg_thread = threading.Thread(target=self._bg_writer.start, daemon=True)
         self._bg_thread.start()
         return self
@@ -355,7 +485,22 @@ class HDF5StorageWriter[State, WriterConfig]:
         assert self._bg_writer is not None, "Must be used inside a with-block"
         self._bg_writer.write(state, step)
 
-    def _prepare_write(self, state: State, step: int) -> list[tuple[int, Index, Any]]:
+    def log_batch(self, states: StateBatch[State], start_step: int) -> None:
+        """Queue a contiguous batch of states for async background writing.
+
+        Args:
+            states: Stacked states for steps ``start_step`` through
+                ``start_step + len(states) - 1``.
+            start_step: Simulation step of the first state in ``states``.
+        """
+        count = len(states)
+        if count == 0:
+            return
+        self._actual_steps = start_step + count
+        assert self._bg_writer is not None, "Must be used inside a with-block"
+        self._bg_writer.write_batch(states, start_step)
+
+    def _prepare_write(self, state: State, step: int) -> list[_WriteItem]:
         """Extract loggable data on the main thread (before JAX donation).
 
         Args:
@@ -363,45 +508,97 @@ class HDF5StorageWriter[State, WriterConfig]:
             step: The current simulation step.
 
         Returns:
-            ``(group_index, dataset_index, data)`` tuples for groups due to log.
+            Queued write items for groups due to log at ``step``.
         """
-        to_log: list[tuple[int, Index, Any]] = []
+        to_log: list[_WriteItem] = []
         for i, group in enumerate(self._group_writers):
             if group.logging_frequency.should_log(step):
                 index = group.logging_frequency.dataset_index(step)
-                to_log.append((i, index, group.view(state)))
+                to_log.append(_SingleWrite(i, index, group.view(state)))
         return to_log
 
-    def _write(self, to_write: list[tuple[int, Index, Any]]) -> None:
-        """Write extracted ``(group, index, data)`` tuples to their datasets.
+    def _prepare_write_batch(
+        self, states: StateBatch[State], start_step: int
+    ) -> list[_WriteItem]:
+        """Extract loggable data for a batch of steps on the main thread.
 
         Args:
-            to_write: ``(group_index, dataset_index, data)`` tuples to write.
+            states: Stacked states starting at ``start_step``.
+            start_step: Simulation step of the first state in ``states``.
+
+        Returns:
+            Queued write items for groups due to log in this step range.
         """
-        for i, idx, data in to_write:
-            self._group_writers[i].writer.write(data, idx)
+        count = len(states)
+        to_log: list[_WriteItem] = []
+        on_host = states.is_host
+        for i, group in enumerate(self._group_writers):
+            selection = _batch_slice(group.logging_frequency, start_step, count)
+            if not selection:
+                continue
+            if isinstance(selection, tuple):
+                selector, first_index = selection
+                selected = (
+                    states[selector]
+                    if isinstance(selector, slice)
+                    else states.select(selector)
+                )
+                leaves, on_device = group.extract_batch(selected)
+                to_log.append(
+                    _BatchWrite(i, first_index, len(selected), leaves, on_device)
+                )
+            else:
+                for offset, index in selection:
+                    to_log.append(
+                        _SingleWrite(
+                            i,
+                            index,
+                            group.extract_one(states[offset], on_host=on_host),
+                        )
+                    )
+        return to_log
 
 
-def _init_group_writers[S, WC](
-    hdf5_file: h5py.File,
+def _batch_slice(
+    freq: LoggingFrequency, start_step: int, count: int
+) -> tuple[slice | list[int], int] | list[tuple[int, Index]]:
+    """Map ``[start_step, start_step + count)`` to one contiguous write or per-step writes."""
+    if isinstance(freq, Once):
+        return [(0, ...)] if start_step == 0 else []
+    if isinstance(freq, EveryNStep):
+        first = (-start_step) % freq.n
+        if first >= count:
+            return []
+        return slice(first, count, freq.n), (start_step + first) // freq.n
+    offsets = [o for o in range(count) if freq.should_log(start_step + o)]
+    if not offsets:
+        return []
+    indices = [freq.dataset_index(start_step + o) for o in offsets]
+    first_idx = indices[0]
+    if isinstance(first_idx, int) and all(
+        idx == first_idx + k for k, idx in enumerate(indices)
+    ):
+        return offsets, first_idx
+    return list(zip(offsets, indices, strict=True))
+
+
+@dataclass(frozen=True)
+class _PreparedGroup[S]:
+    group_name: str
+    group_config: WriterGroupConfig[S, Any]
+    view: View[S, Any]
+    initial_sample: object
+    leading_dims: tuple[int, ...]
+
+
+def _prepare_group_specs[S, WC](
     config: WC,
     state: S,
     total_steps: int,
     *,
     compile_views: bool = True,
-) -> list[GroupWriters[S, Any]]:
-    """Create one HDF5 group and its datasets per ``WriterGroupConfig`` leaf.
-
-    Args:
-        hdf5_file: Open file to populate with groups and metadata.
-        config: Pytree of ``WriterGroupConfig`` leaves describing each group.
-        state: Initial state, used to size each group's datasets.
-        total_steps: Total steps in the run, used for the leading dimensions.
-        compile_views: Whether to jit-compile each group's view of the state.
-
-    Returns:
-        One ``GroupWriters`` per config leaf, in leaf order.
-    """
+) -> tuple[jax.tree_util.PyTreeDef, list[_PreparedGroup[S]], int]:
+    """Evaluate initial group samples once and compute the largest HDF5 chunk in bytes."""
 
     def is_group_config(x: object) -> bool:
         return isinstance(x, WriterGroupConfig)
@@ -413,29 +610,69 @@ def _init_group_writers[S, WC](
     assert all(isinstance(c[1], WriterGroupConfig) for c in confs_and_paths), (
         "All leaves of WriterConfig must be WriterGroupConfig"
     )
+    prepared: list[_PreparedGroup[S]] = []
+    max_chunk_bytes = 0
+    for path, group_config in confs_and_paths:
+        group_name = "group" + "".join(map(str, path))
+        view = (
+            identity
+            if group_config.view is identity
+            else (jit(group_config.view) if compile_views else group_config.view)
+        )
+        leading_dims = group_config.logging_frequency.leading_shape(total_steps)
+        initial_sample = view(state)
+        if group_config.compression is not None:
+            max_chunk_bytes = max(
+                max_chunk_bytes,
+                group_config.compression.max_chunk_bytes(initial_sample, leading_dims),
+            )
+        prepared.append(
+            _PreparedGroup(
+                group_name=group_name,
+                group_config=group_config,
+                view=view,
+                initial_sample=initial_sample,
+                leading_dims=leading_dims,
+            )
+        )
+    return conf_structure, prepared, max_chunk_bytes
+
+
+def _init_group_writers[S, WC](
+    hdf5_file: h5py.File,
+    config: WC,
+    conf_structure: jax.tree_util.PyTreeDef,
+    prepared: list[_PreparedGroup[S]],
+    *,
+    compile_views: bool,
+    state_structure: jax.tree_util.PyTreeDef,
+) -> list[GroupWriters[S, Any]]:
+    """Create one HDF5 group and its datasets per prepared group spec."""
     hdf5_file.create_dataset(
         "config_pytree", data=np.void(pickle.dumps(conf_structure))
     )
     hdf5_file.attrs["config_class_name"] = type(config).__qualname__
     group_names: list[str] = []
     group_writers: list[GroupWriters[S, Any]] = []
-    for path, group_config in confs_and_paths:
-        group_name = "group" + "".join(map(str, path))
-        group = hdf5_file.create_group(group_name)
-        view = jit(group_config.view) if compile_views else group_config.view
-        leading_dims = group_config.logging_frequency.leading_shape(total_steps)
+    for spec in prepared:
+        group = hdf5_file.create_group(spec.group_name)
         writer = Hdf5ObjWriter.init(
-            group, view(state), leading_dims, group_config.compression
+            group,
+            spec.initial_sample,
+            spec.leading_dims,
+            spec.group_config.compression,
         )
         group_writers.append(
             GroupWriters(
-                view,
-                group_config.logging_frequency,
+                spec.view,
+                spec.group_config.logging_frequency,
                 writer,
-                compression=group_config.compression,
+                compression=spec.group_config.compression,
+                compile_views=compile_views,
+                _state_structure=state_structure,
             )
         )
-        group_names.append(group_name)
+        group_names.append(spec.group_name)
     hdf5_file.attrs["group_names"] = json.dumps(group_names)
     return group_writers
 
@@ -504,6 +741,25 @@ class Hdf5ObjWriter[Storage]:
         for dataset, value in zip(self.datasets, jax.tree.leaves(state), strict=True):
             dataset[index] = np.asarray(value)
 
+    def write_leaves(
+        self, leaves: Sequence[jax.Array | np.ndarray], start: int
+    ) -> None:
+        """Write pre-stacked leaf arrays to ``[start : start + count]``.
+
+        Splits writes at each chunked dataset's leading chunk boundary so
+        completed chunks flush once for SWMR readers without partial-chunk
+        re-compression.
+
+        Args:
+            leaves: Stacked leaf arrays with a leading step axis, in dataset order.
+            start: Leading-axis index of the first step.
+        """
+        if not self.datasets:
+            return
+        stop = start + int(leaves[0].shape[0])
+        for dataset, leaf in zip(self.datasets, leaves, strict=True):
+            _write_chunked(dataset, np.asarray(leaf), start, stop)
+
     def write_block(self, states: list[Storage], start: int) -> None:
         """Write a contiguous block of states to ``[start : start + len(states)]``.
 
@@ -514,17 +770,43 @@ class Hdf5ObjWriter[Storage]:
             states: Per-step values to stack and write, in order.
             start: Leading-axis index of the first state.
         """
-        stop = start + len(states)
         if all(isinstance(x, np.ndarray) for x in jax.tree.leaves(states[0])):
             # Samples already collected on the host must not make a GPU round trip.
             leaves = [jax.tree.leaves(state) for state in states]
-            stacked = [np.stack(column) for column in zip(*leaves, strict=True)]
+            stacked: Sequence[jax.Array | np.ndarray] = [
+                np.stack(column) for column in zip(*leaves, strict=True)
+            ]
         else:
             stacked = _stack_leaves(states)
-        for j, dataset in enumerate(self.datasets):
-            dataset[start:stop] = np.asarray(stacked[j])
-        if len(self.datasets) > 0:
-            self.datasets[0].file.flush()
+        self.write_leaves(stacked, start)
+
+
+def _write_chunked(
+    dataset: h5py.Dataset, array: np.ndarray, start: int, stop: int
+) -> None:
+    chunks = dataset.chunks
+    if chunks is None or chunks[0] <= 0:
+        _write_slice(dataset, array, start, stop)
+        dataset.flush()
+        return
+    chunk_len = chunks[0]
+    pos = start
+    while pos < stop:
+        boundary = ((pos // chunk_len) + 1) * chunk_len
+        end = min(stop, boundary)
+        _write_slice(dataset, array[pos - start : end - start], pos, end)
+        if end == boundary:
+            dataset.flush()
+        pos = end
+
+
+def _write_slice(
+    dataset: h5py.Dataset, array: np.ndarray, start: int, stop: int
+) -> None:
+    if array.flags.c_contiguous and array.dtype == dataset.dtype:
+        dataset.write_direct(array, dest_sel=np.s_[start:stop])
+    else:
+        dataset[start:stop] = array
 
 
 @jit
@@ -739,6 +1021,77 @@ class GroupReader[Storage]:
         return self.read(index)
 
 
+class _GroupBuffer:
+    """Per-group write buffer that coalesces small writes before hitting HDF5."""
+
+    def __init__(self, group: GroupWriters[Any, Any]) -> None:
+        self._group = group
+        self._singles: list[tuple[Index, object]] = []
+        self._batches: list[_BatchWrite] = []
+        self._batch_frames = 0
+
+    def add(self, item: _WriteItem) -> None:
+        if isinstance(item, _BatchWrite):
+            self._flush_singles()
+            if self._batches:
+                prev = self._batches[-1]
+                if prev.start + prev.count != item.start:
+                    self._flush_batches()
+            if not self._batches and 2 * item.count >= self._group.batch_size:
+                self._group.writer.write_leaves(item.leaves, item.start)
+                return
+            self._batches.append(item)
+            self._batch_frames += item.count
+            if self._batch_frames >= self._group.batch_size:
+                self._flush_batches()
+        else:
+            self._flush_batches()
+            self._singles.append((item.index, item.data))
+            if len(self._singles) >= self._group.batch_size:
+                self._flush_singles()
+
+    def flush(self) -> None:
+        self._flush_singles()
+        self._flush_batches()
+
+    def _flush_singles(self) -> None:
+        if not self._singles:
+            return
+        writer = self._group.writer
+        first = self._singles[0][0]
+        if (
+            len(self._singles) > 1
+            and isinstance(first, int)
+            and all(idx == first + k for k, (idx, _) in enumerate(self._singles))
+        ):
+            writer.write_block([data for _, data in self._singles], first)
+        else:
+            for index, data in self._singles:
+                writer.write(data, index)
+        self._singles.clear()
+
+    def _flush_batches(self) -> None:
+        if not self._batches:
+            return
+        writer = self._group.writer
+        first = self._batches[0].start
+        if len(self._batches) == 1:
+            writer.write_leaves(self._batches[0].leaves, first)
+        else:
+            columns = zip(*(chunk.leaves for chunk in self._batches), strict=True)
+            leaves = tuple(
+                np.concatenate([np.asarray(part) for part in column], axis=0)
+                for column in columns
+            )
+            writer.write_leaves(leaves, first)
+        self._batches.clear()
+        self._batch_frames = 0
+
+
+def _has_device_batch(items: Sequence[_WriteItem]) -> bool:
+    return any(isinstance(item, _BatchWrite) and item.on_device for item in items)
+
+
 @dataclass
 class BackgroundWriter[State, WriterConfig]:
     """Background thread worker that asynchronously writes pre-extracted data to HDF5.
@@ -749,35 +1102,53 @@ class BackgroundWriter[State, WriterConfig]:
 
     Attributes:
         storage_writer: Writer that owns the file and the group writers.
-        data_queue: Pending ``(group_index, dataset_index, data)`` batches, one
-            list per logged step.
-        running: Event that keeps the loop running while set.
+        data_queue: Pending write entries, terminated by ``None``.
     """
 
     storage_writer: HDF5StorageWriter[State, WriterConfig]
-    data_queue: queue.Queue[list[tuple[int, Index, Any]]]
-    running: threading.Event
-    # Per-group buffer of (dataset_index, data) pending a block write.
-    _buffers: defaultdict[int, list[tuple[Index, Any]]] = field(
-        default_factory=lambda: defaultdict(list), repr=False
+    data_queue: queue.Queue[list[_WriteItem] | None]
+    _device_slots: threading.Semaphore = field(
+        default_factory=lambda: threading.Semaphore(2), repr=False
     )
+    _group_buffers: list[_GroupBuffer] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._group_buffers = [
+            _GroupBuffer(group) for group in self.storage_writer._group_writers
+        ]
 
     def start(self) -> None:
         """Main loop for the background writer thread."""
         logging.info("Writer thread started")
-        while self.running.is_set():
+        while True:
+            items = self.data_queue.get()
+            if items is None:
+                try:
+                    self._flush_all()
+                finally:
+                    self.data_queue.task_done()
+                break
             try:
-                to_log = self.data_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            try:
-                self._buffer(to_log)
+                for item in self._resolve_device_batches(items):
+                    self._group_buffers[item.group].add(item)
             except Exception as e:
                 logging.error(f"Error processing data: {e}")
             finally:
                 self.data_queue.task_done()
-        self._flush_all()  # drain remaining buffers on shutdown
         logging.info("Writer thread stopped")
+
+    def _resolve_device_batches(self, items: list[_WriteItem]) -> list[_WriteItem]:
+        if not _has_device_batch(items):
+            return items
+        try:
+            return [
+                item.to_host()
+                if isinstance(item, _BatchWrite) and item.on_device
+                else item
+                for item in items
+            ]
+        finally:
+            self._device_slots.release()
 
     def write(self, state: State, step: int) -> None:
         """Queue state data for asynchronous writing to HDF5.
@@ -786,50 +1157,30 @@ class BackgroundWriter[State, WriterConfig]:
             state: Full simulation state to extract and queue.
             step: The current simulation step.
         """
-        self.data_queue.put(self.storage_writer._prepare_write(state, step))
+        items = self.storage_writer._prepare_write(state, step)
+        if items:
+            self.data_queue.put(items)
 
-    def _buffer(self, to_log: list[tuple[int, Index, Any]]) -> None:
-        """Append each group's data to its buffer, flushing when the batch is full.
-
-        Args:
-            to_log: ``(group_index, dataset_index, data)`` tuples to buffer.
-        """
-        group_writers = self.storage_writer._group_writers
-        for i, index, data in to_log:
-            buffer = self._buffers[i]
-            buffer.append((index, data))
-            if len(buffer) >= group_writers[i].batch_size:
-                self._flush_group(i)
-
-    def _flush_group(self, i: int) -> None:
-        """Write group ``i``'s buffer as one block if contiguous, else step by step.
+    def write_batch(self, states: StateBatch[State], start_step: int) -> None:
+        """Queue a contiguous batch of states for asynchronous writing to HDF5.
 
         Args:
-            i: Index of the group whose buffer to flush.
+            states: Stacked states starting at ``start_step``.
+            start_step: Simulation step of the first state in ``states``.
         """
-        buffer = self._buffers.get(i)
-        if not buffer:
+        items = self.storage_writer._prepare_write_batch(states, start_step)
+        if not items:
             return
-        writer = self.storage_writer._group_writers[i].writer
-        indices = [index for index, _ in buffer]
-        first = indices[0]
-        if (
-            len(buffer) > 1
-            and isinstance(first, int)
-            and all(x == first + k for k, x in enumerate(indices))
-        ):
-            writer.write_block([data for _, data in buffer], first)
-        else:
-            for index, data in buffer:
-                writer.write(data, index)
-        buffer.clear()
+        if _has_device_batch(items):
+            self._device_slots.acquire()
+        self.data_queue.put(items)
 
     def _flush_all(self) -> None:
         """Flush every group's pending buffer."""
-        for i in list(self._buffers):
-            self._flush_group(i)
+        for buf in self._group_buffers:
+            buf.flush()
 
     def stop(self) -> None:
-        """Drain the queue, then signal the thread to flush buffers and stop."""
+        """Queue shutdown and wait until all writes and flushes finish."""
+        self.data_queue.put(None)
         self.data_queue.join()
-        self.running.clear()
