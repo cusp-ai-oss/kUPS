@@ -185,6 +185,13 @@ def candidate_image_counts(cells: Cell[AnyPeriodicity], cutoffs: units.Length) -
     return jnp.where(jnp.array(cells.periodic), images, 1)
 
 
+def required_image_capacity(
+    num_candidates: int, required: Array, multiple: Array
+) -> Array:
+    """Grow past the candidate buffer to enable replication for a second image."""
+    return jnp.where(multiple, jnp.maximum(required, num_candidates + 1), required)
+
+
 def _get_candidate_images(
     candidates: Candidates,
     keys: Table[ParticleId, FractionalPoints],
@@ -221,12 +228,8 @@ def _get_candidate_images(
     num_cands = candidates.key_idx.size
     required = per_candidate.sum()
     if out_size.size <= num_cands:
-        # A buffer no larger than the candidates keeps only the minimum image
-        # (below), which is exact only while no candidate reaches a second image.
-        # Otherwise require more room than there are candidates, so the fix grows
-        # the buffer into the replication path instead of dropping images.
-        required = jnp.where(
-            (per_candidate > 1).any(), jnp.maximum(required, num_cands + 1), required
+        required = required_image_capacity(
+            num_cands, required, (per_candidate > 1).any()
         )
     out_size = out_size.generate_assertion(required)
     if num_cands == 0 or out_size.size <= num_cands:

@@ -18,9 +18,9 @@ the set is just appending another ``(implementation, cost)`` pair to
 ``implementations``; all implementations are built from one lens, so they share
 the ``UniversalNeighborlistParameters`` capacities.
 
-Costs use coarse counts rather than cutoff or box geometry: counts are static at
-trace time, so the dispatch is a plain Python branch that compiles only the
-selected implementation.
+The cell-list estimate uses the grid and candidate capacities. These reflect
+box geometry and cutoff but are static at trace time. Only the selected
+implementation compiles.
 """
 
 from __future__ import annotations
@@ -82,8 +82,12 @@ class NeighborListCandidate:
     cost: NeighborListCost = field(static=True)
 
 
-# Average particles per system at which O(N) cell-list overtakes O(N^2/K) dense.
+# Bound dense work even when the shared buffers have grown to fit all pairs.
 _CELL_LIST_CROSSOVER = 10_000
+# Charge the grid setup at least as much as a small dense search.
+_GRID_SETUP_PARTICLES = 2_048
+# Relative cost of joining and filtering a cell candidate versus a dense pair.
+_CELL_CANDIDATE_COST = 3
 
 
 def dense_cost(num_particles: int, num_systems: int) -> float:
@@ -92,9 +96,22 @@ def dense_cost(num_particles: int, num_systems: int) -> float:
 
 
 def cell_list_cost(num_particles: int, num_systems: int) -> float:
-    """Default cost for :class:`CellListNeighborList` (``O(N)`` with a large
-    constant, crossing dense at ``_CELL_LIST_CROSSOVER`` particles per system)."""
+    """Fallback cell-list cost when only particle and system counts are known."""
     return _CELL_LIST_CROSSOVER * num_particles
+
+
+@dataclass
+class _CellListCost:
+    """Estimate grid work and padded candidate work in dense-pair units."""
+
+    cells: int
+    candidates: int
+
+    def __call__(self, num_particles: int, num_systems: int) -> float:
+        setup = dense_cost(_GRID_SETUP_PARTICLES, num_systems)
+        grid = num_systems * self.cells
+        pairs = _CELL_CANDIDATE_COST * num_particles * self.candidates
+        return min(cell_list_cost(num_particles, num_systems), max(setup, grid + pairs))
 
 
 def all_dense_cost(num_particles: int, num_systems: int) -> float:
@@ -146,14 +163,19 @@ class AdaptiveNeighborList(NeighborList[Literal[2]]):
         Returns:
             An ``AdaptiveNeighborList`` over dense, cell-list, and all-dense.
         """
+        cell_list = CellListNeighborList.new(state, lens, cutoffs)
+        cell_cost = _CellListCost(
+            cells=cell_list.cells.size,
+            candidates=max(
+                cell_list.avg_candidates.size, cell_list.avg_image_candidates.size
+            ),
+        )
         return cls(
             (
                 NeighborListCandidate(
                     DenseNearestNeighborList.new(state, lens, cutoffs), dense_cost
                 ),
-                NeighborListCandidate(
-                    CellListNeighborList.new(state, lens, cutoffs), cell_list_cost
-                ),
+                NeighborListCandidate(cell_list, cell_cost),
                 NeighborListCandidate(
                     AllDenseNearestNeighborList.new(state, lens, cutoffs),
                     all_dense_cost,
