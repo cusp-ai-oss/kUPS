@@ -82,6 +82,11 @@ class StateBatch[State]:
             )
         return StateBatch(stacked, structure)
 
+    @property
+    def is_host(self) -> bool:
+        """Whether all leaf arrays already reside on the host as NumPy arrays."""
+        return all(isinstance(array, np.ndarray) for array in self.arrays)
+
     def __len__(self) -> int:
         if not self.arrays:
             return 0
@@ -95,6 +100,12 @@ class StateBatch[State]:
 
     def __getitem__(self, index: int | slice) -> State | StateBatch[State]:
         if isinstance(index, slice):
+            if (
+                index.start in (None, 0)
+                and index.step in (None, 1)
+                and (index.stop is None or index.stop >= len(self))
+            ):
+                return self
             return StateBatch(
                 tuple(array[index, ...] for array in self.arrays), self.structure
             )
@@ -232,17 +243,18 @@ class TqdmLogger[State]:
 class ProfileLogger[State]:
     """Logger that captures a JAX profiler trace over a range of steps.
 
-    Since ``log(state, step)`` is called *after* step ``step`` has executed,
-    the trace is started one step early: the call at ``start_step - 1``
-    arms the profiler so that ``start_step`` through ``end_step`` are
-    captured.  When ``start_step == 0``, the trace begins in ``__enter__``.
+    Since ``log(state, step)`` and ``log_batch(states, start_step)`` are called
+    *after* steps have executed, the trace starts at the first log boundary at
+    or after ``start_step`` (or in ``__enter__`` when ``start_step <= 0``) and
+    stops once at least ``end_step - start_step`` subsequent steps have run.
+    Batched calls never start and stop inside the same call.
 
     The resulting trace can be viewed in TensorBoard or Perfetto.
 
     Args:
         log_dir: Directory to write the profiler trace.
         start_step: First step to trace (inclusive).
-        end_step: Last step to trace (inclusive).
+        end_step: Step to stop tracing (exclusive).
     """
 
     def __init__(
@@ -255,9 +267,13 @@ class ProfileLogger[State]:
         self._start_step = start_step
         self._end_step = end_step
         self._trace: Any | None = None
+        self._traced_steps = 0
+        self._done = False
 
     def __enter__(self) -> Self:
-        if self._start_step == 0:
+        self._traced_steps = 0
+        self._done = False
+        if self._start_step <= 0 and self._end_step > self._start_step:
             self._start_trace()
         return self
 
@@ -265,17 +281,21 @@ class ProfileLogger[State]:
         self._stop_trace()
 
     def log(self, state: State, step: int) -> None:
-        if step == self._start_step - 1:
-            self._start_trace()
-        elif step == self._end_step - 1:
-            self._stop_trace()
+        self._record_steps(step + 1, 1)
 
     def log_batch(self, states: StateBatch[State], start_step: int) -> None:
-        for step in range(start_step, start_step + len(states)):
-            if step == self._start_step - 1:
-                self._start_trace()
-            elif step == self._end_step - 1:
+        count = len(states)
+        self._record_steps(start_step + count, count)
+
+    def _record_steps(self, next_step: int, count: int) -> None:
+        if count <= 0 or self._done:
+            return
+        if self._trace is not None:
+            self._traced_steps += count
+            if self._traced_steps >= self._end_step - self._start_step:
                 self._stop_trace()
+        elif next_step >= self._start_step and self._end_step > self._start_step:
+            self._start_trace()
 
     def _start_trace(self) -> None:
         if self._trace is not None:
@@ -289,4 +309,5 @@ class ProfileLogger[State]:
             return
         self._trace.__exit__(None, None, None)
         self._trace = None
+        self._done = True
         logging.info("JAX profiler trace saved to %s", self._log_dir)

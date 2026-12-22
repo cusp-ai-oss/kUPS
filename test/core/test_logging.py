@@ -186,7 +186,7 @@ class TestProfileLogger:
         batch = StateBatch.from_states([np.array(0.0), np.array(1.0)])
         with tempfile.TemporaryDirectory() as tmp:
             logger: ProfileLogger[np.ndarray] = ProfileLogger(
-                tmp, start_step=3, end_step=5
+                tmp, start_step=3, end_step=6
             )
             with patch("kups.core.logging.jax.profiler.trace") as mock_trace:
                 ctx = MagicMock()
@@ -197,8 +197,34 @@ class TestProfileLogger:
                     logger.log_batch(batch, 2)
                     ctx.__enter__.assert_called_once()
                     ctx.__exit__.assert_not_called()
+                    # Only 2 steps traced so far (< 3 requested); keep tracing.
                     logger.log_batch(batch, 4)
+                    ctx.__exit__.assert_not_called()
+                    # 4 traced steps (>= 3 requested); stop and stay stopped.
+                    logger.log_batch(batch, 6)
                     ctx.__exit__.assert_called_once()
+                    logger.log_batch(batch, 8)
+                    ctx.__enter__.assert_called_once()
+
+    def test_log_batch_never_starts_and_stops_in_same_call(self) -> None:
+        batch = StateBatch.from_states([np.array(float(i)) for i in range(10)])
+        with tempfile.TemporaryDirectory() as tmp:
+            logger: ProfileLogger[np.ndarray] = ProfileLogger(
+                tmp, start_step=2, end_step=5
+            )
+            with patch("kups.core.logging.jax.profiler.trace") as mock_trace:
+                ctx = MagicMock()
+                mock_trace.return_value = ctx
+                with logger:
+                    # Window [2, 5) lies within batch 0: arm for batch 1 instead of
+                    # starting and stopping immediately with zero steps traced.
+                    logger.log_batch(batch, 0)
+                    ctx.__enter__.assert_called_once()
+                    ctx.__exit__.assert_not_called()
+                    logger.log_batch(batch, 10)
+                    ctx.__exit__.assert_called_once()
+                    logger.log_batch(batch, 20)
+                    ctx.__enter__.assert_called_once()
 
 
 class TestStateBatchAndBatchedLoggers:
