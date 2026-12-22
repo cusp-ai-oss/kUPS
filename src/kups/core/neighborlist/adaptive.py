@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 from typing import Literal, Protocol, overload
 
+import jax
 import jax.numpy as jnp
 
 from kups.core import units
@@ -36,6 +37,7 @@ from kups.core.lens import Lens, lens
 from kups.core.neighborlist.all_dense import AllDenseNearestNeighborList
 from kups.core.neighborlist.cell_list import CellListNeighborList
 from kups.core.neighborlist.compact import ReduceCompactor
+from kups.core.neighborlist.cuda import MAX_MASK_PARTICLES, supports_cuda
 from kups.core.neighborlist.dense import DenseNearestNeighborList
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.masks import (
@@ -44,7 +46,7 @@ from kups.core.neighborlist.masks import (
     InBoundsMask,
     InclusionMatchMask,
 )
-from kups.core.neighborlist.pipeline import select_candidates
+from kups.core.neighborlist.pipeline import build_radius_graph, select_candidates
 from kups.core.neighborlist.types import (
     CandidateBatch,
     IsNeighborListState,
@@ -84,10 +86,9 @@ class NeighborListCandidate:
 
 # Bound dense work even when the shared buffers have grown to fit all pairs.
 _CELL_LIST_CROSSOVER = 10_000
-# Charge the grid setup at least as much as a small dense search.
-_GRID_SETUP_PARTICLES = 2_048
-# Relative cost of joining and filtering a cell candidate versus a dense pair.
-_CELL_CANDIDATE_COST = 3
+# Express grid setup in units of a small dense search on each backend.
+_GRID_SETUP_JAX = 1024
+_GRID_SETUP_CUDA = 2048
 
 
 def dense_cost(num_particles: int, num_systems: int) -> float:
@@ -106,12 +107,20 @@ class _CellListCost:
 
     cells: int
     candidates: int
+    single_precision: bool
 
-    def __call__(self, num_particles: int, num_systems: int) -> float:
-        setup = dense_cost(_GRID_SETUP_PARTICLES, num_systems)
+    def __call__(
+        self, num_particles: int, num_systems: int, *, cuda: bool = False
+    ) -> float:
+        # In float32 on CUDA, grid launch overhead dominates across the batch.
+        setup = dense_cost(
+            _GRID_SETUP_CUDA if cuda else _GRID_SETUP_JAX,
+            1 if cuda and self.single_precision else num_systems,
+        )
         grid = num_systems * self.cells
-        pairs = _CELL_CANDIDATE_COST * num_particles * self.candidates
-        return min(cell_list_cost(num_particles, num_systems), max(setup, grid + pairs))
+        # A cell candidate needs a grid lookup and a pair check.
+        pairs = 2 * num_particles * self.candidates
+        return min(cell_list_cost(num_particles, num_systems), setup + grid + pairs)
 
 
 def all_dense_cost(num_particles: int, num_systems: int) -> float:
@@ -166,6 +175,7 @@ class AdaptiveNeighborList(NeighborList[Literal[2]]):
         cell_list = CellListNeighborList.new(state, lens, cutoffs)
         cell_cost = _CellListCost(
             cells=cell_list.cells.size,
+            single_precision=cutoffs.data.dtype == jnp.float32,
             candidates=max(
                 cell_list.avg_candidates.size, cell_list.avg_image_candidates.size
             ),
@@ -192,12 +202,17 @@ class AdaptiveNeighborList(NeighborList[Literal[2]]):
         """Seed from a state exposing ``neighborlist_params``."""
         return cls.new(state, lens(lambda s: s.neighborlist_params), cutoffs)
 
-    def _choose(self, num_particles: int, num_systems: int) -> NeighborList[Literal[2]]:
-        """Return the cheapest implementation for the given counts."""
-        return min(
-            self.implementations,
-            key=lambda candidate: candidate.cost(num_particles, num_systems),
-        ).neighborlist
+    def _choose(
+        self, num_particles: int, num_systems: int, *, cuda: bool = False
+    ) -> NeighborList[Literal[2]]:
+        """Use ordinary JAX costs unless this call can launch CUDA kernels."""
+
+        def cost(candidate: NeighborListCandidate) -> float:
+            if isinstance(candidate.cost, _CellListCost):
+                return candidate.cost(num_particles, num_systems, cuda=cuda)
+            return candidate.cost(num_particles, num_systems)
+
+        return min(self.implementations, key=cost).neighborlist
 
     def pair_candidates(
         self,
@@ -265,4 +280,37 @@ class AdaptiveNeighborList(NeighborList[Literal[2]]):
         nl = self._choose(keys.size, systems.size)
         if queries is not None:
             return nl(keys, systems, queries=queries)
-        return nl(keys, systems, queried_keys=queried_keys)
+        if queried_keys is not None:
+            return nl(keys, systems, queried_keys=queried_keys)
+        # CUDA setup can only raise the cost of a cell search. Reconsider it
+        # only for an eligible full graph, never for a query or a cached list.
+        if (
+            not isinstance(nl, CellListNeighborList)
+            or nl.cache is not None
+            or keys.size > MAX_MASK_PARTICLES
+            or not supports_cuda(nl, keys, systems)
+        ):
+            return nl(keys, systems)
+        dense = self._choose(keys.size, systems.size, cuda=True)
+        if not isinstance(dense, DenseNearestNeighborList) or not supports_cuda(
+            dense, keys, systems
+        ):
+            return nl(keys, systems)
+
+        # Only the implicit mask can reserve the worst-case join without
+        # allocating all pairs. Keep the cell buffers and repair lenses intact.
+        width = dense.avg_candidates.size
+        if width < keys.size:
+            factor = math.ceil(keys.size / width)
+            dense = DenseNearestNeighborList(
+                avg_candidates=dense.avg_candidates.multiply(factor),
+                avg_image_candidates=dense.avg_image_candidates.multiply(factor),
+                avg_edges=dense.avg_edges,
+                cutoffs=dense.cutoffs,
+            )
+        return jax.lax.platform_dependent(
+            cuda=lambda: dense(keys, systems),
+            default=lambda: build_radius_graph(
+                nl, keys, systems, queries=None, queried_keys=None
+            ),
+        )

@@ -20,7 +20,8 @@ jobs:
           uv run --no-default-groups --group cuda python -c 'from kups.core.utils.cuda import cuda_available; assert cuda_available(), "CUDA search unavailable on GPU runner"'
           uv run --no-default-groups --group dev --group cuda pytest -n 0 --no-cov \
             test/core/test_cuda.py test/core/neighborlist/test_cuda.py \
-            test/core/neighborlist/test_segment_graph.py
+            test/core/neighborlist/test_segment_graph.py test/core/neighborlist/test_adaptive.py \
+            test/core/neighborlist/integration/test_adaptive.py
       - name: Run statistical validation
         run: uv run --no-default-groups --group cuda python validate.py
         working-directory: ci/statistical

@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy.testing as npt
 import pytest
+from jax.numpy import float32, float64
 
 from kups.core.cell import OrthogonalFrame, PeriodicCell
 from kups.core.data import Index
@@ -91,28 +92,38 @@ class TestAdaptiveNeighborList:
         assert isinstance(nl._choose(64, 1), DenseNearestNeighborList)
         assert isinstance(nl._choose(20_000, 1), CellListNeighborList)
 
+    @pytest.mark.parametrize("multiplier", [1.0, 1.2])
     @pytest.mark.parametrize(
-        "systems_count, cutoff, expected",
+        "batch, size, cutoff, dtype, jax_choice, cuda_choice",
         [
-            (1, 4.0, CellListNeighborList),
-            (1, 8.0, DenseNearestNeighborList),
-            (4, 4.0, CellListNeighborList),
-            (16, 4.0, DenseNearestNeighborList),
+            (1, 1024, 4, float32, DenseNearestNeighborList, DenseNearestNeighborList),
+            (1, 2048, 4, float32, CellListNeighborList, DenseNearestNeighborList),
+            (1, 4096, 4, float32, CellListNeighborList, CellListNeighborList),
+            (1, 4096, 8, float32, DenseNearestNeighborList, DenseNearestNeighborList),
+            (2, 2048, 4, float32, CellListNeighborList, CellListNeighborList),
+            (4, 1024, 4, float32, CellListNeighborList, DenseNearestNeighborList),
+            (4, 1024, 4, float64, CellListNeighborList, CellListNeighborList),
+            (16, 256, 4, float32, DenseNearestNeighborList, DenseNearestNeighborList),
+            (64, 64, 4, float32, DenseNearestNeighborList, DenseNearestNeighborList),
         ],
     )
-    def test_dispatch_uses_cell_capacity(self, systems_count, cutoff, expected):
-        n = 4096
-        length = 25 * (4 / systems_count) ** (1 / 3)
-        systems, cuts = make_systems(
-            PeriodicCell(OrthogonalFrame(jnp.full((systems_count, 3), length) * A)),
-            jnp.full(systems_count, cutoff),
+    def test_dispatch_uses_cell_capacity(
+        self, batch, size, cutoff, dtype, jax_choice, cuda_choice, multiplier
+    ):
+        if dtype == float64 and not jax.config.values["jax_enable_x64"]:
+            pytest.skip("Requires float64")
+        length = 25 * (size / 1024) ** (1 / 3)
+        cell = PeriodicCell(OrthogonalFrame(jnp.full((batch, 3), length, dtype) * A))
+        systems, cuts = make_systems(cell, jnp.full(batch, cutoff, dtype))
+        counts = systems.set_data(jnp.full(batch, size))
+        params = UniversalNeighborlistParameters.estimate(
+            counts, systems, cuts, multiplier=multiplier
         )
-        counts = systems.set_data(jnp.full(systems_count, n // systems_count))
-        params = UniversalNeighborlistParameters.estimate(counts, systems, cuts)
         nl = AdaptiveNeighborList.new(
             params, identity_lens(UniversalNeighborlistParameters), cuts
         )
-        assert isinstance(nl._choose(n, systems_count), expected)
+        assert isinstance(nl._choose(batch * size, batch), jax_choice)
+        assert isinstance(nl._choose(batch * size, batch, cuda=True), cuda_choice)
 
     def test_augmentation_overrides_choice(self):
         # Appending a cheaper pair makes it win, demonstrating easy augmentation.
