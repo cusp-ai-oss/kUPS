@@ -451,6 +451,8 @@ def key_chain(rng: Array, shape: tuple[int, ...] = ()) -> Generator[Array, None,
 
 @jit(static_argnames="shape")
 def _fold_keys(key: Array, i: np.uint32, shape: tuple[int, ...]) -> Array:
+    if not shape:
+        return jax.random.fold_in(key[0], i)
     return jax.vmap(jax.random.fold_in, in_axes=(0, None))(key, i).reshape(shape)
 
 

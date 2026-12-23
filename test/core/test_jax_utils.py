@@ -114,6 +114,14 @@ def test_key_chain_preserves_counter_sequence(
         jax.config.update("jax_enable_x64", previous_x64)
 
 
+def test_scalar_key_chain_preserves_key_data() -> None:
+    key = jax.random.PRNGKey(42)
+    chain = jax_utils.key_chain(key)
+    seed = jax.random.split(key, 1)[0]
+    for counter in range(3):
+        npt.assert_array_equal(next(chain), jax.random.fold_in(seed, counter))
+
+
 def test_key_chains_share_one_fold_program(monkeypatch: pytest.MonkeyPatch) -> None:
     traces = []
     fold_in = jax.random.fold_in
