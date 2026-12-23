@@ -278,9 +278,10 @@ class MdParameters(BaseModel):
     initialize_momenta: bool = False
     """If True, initialize momenta from Maxwell-Boltzmann distribution."""
     skin: Annotated[units.Length, Scalar] = 1.0 * u.angstrom
-    """Verlet skin of the neighbor list. Pairs within cutoff + skin are listed
-    once and listed again when motion could have brought a missing pair within
-    the cutoff. The skin changes speed, not results."""
+    """Extra distance beyond the cutoff for reusing the neighbor list.
+    Each periodic cell limits the skin to the distance between the cutoff
+    and half its shortest perpendicular length, or zero if the cutoff is larger.
+    The skin changes speed, not results."""
 
     @field_validator("skin")
     @classmethod

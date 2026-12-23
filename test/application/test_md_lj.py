@@ -170,6 +170,31 @@ def test_skin_does_not_change_the_trajectory(monkeypatch: pytest.MonkeyPatch) ->
     np.testing.assert_allclose(finals[1], finals[0], rtol=1e-9, atol=1e-9)
 
 
+def test_capped_skin_preserves_energy_and_forces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 10.6 Å box allows only 1.3 Å of skin beyond the 4 Å cutoff."""
+    _, reference = _propagator_and_state(monkeypatch, skin=0.0)
+    _, capped = _propagator_and_state(monkeypatch, skin=2.0)
+    params = capped.skin_list.parameters
+    assert params.avg_image_candidates == params.avg_candidates
+    tol = 32 * float(jnp.finfo(capped.particles.data.positions.dtype).eps)
+    testing.assert_allclose(
+        capped.systems.data.potential_energy,
+        reference.systems.data.potential_energy,
+        EV,
+        rtol=tol,
+        atol=tol,
+    )
+    testing.assert_allclose(
+        capped.particles.data.forces,
+        reference.particles.data.forces,
+        FORCE,
+        rtol=tol,
+        atol=tol,
+    )
+
+
 def test_negative_skin_is_rejected() -> None:
     """A negative skin would list fewer pairs than the cutoff needs."""
     md = _config(_tmp_h5(), "unused").md
