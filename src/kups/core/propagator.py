@@ -285,10 +285,10 @@ def _cond_or_zeros[S, R](pred: Array, fn: Callable[[S], R], operand: S) -> R:
         return leaves
 
     with jax.disable_jit(False):
-        traced = jax.make_jaxpr(flat)(operand)
+        traced, shapes = jax.make_jaxpr(flat, return_shape=True)(operand)
 
         def zeros(_: S) -> list[Array]:
-            return [jnp.zeros(a.shape, a.dtype) for a in traced.out_avals]
+            return [jnp.zeros(a.shape, a.dtype) for a in shapes]
 
         def branch(x: S) -> list[Array]:
             return jaxpr_as_fun(traced)(*jax.tree.leaves(x))
