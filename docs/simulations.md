@@ -218,7 +218,14 @@ CuspAI publishes JAX exports of MACE and Orb on the Hugging Face Hub — one rep
 
 These are re-exports (via [Tojax](https://github.com/cusp-ai-oss/tojax)), not retrainings — weights and architectures are unchanged from upstream.
 
-> Meta's [UMA](https://huggingface.co/facebook/UMA) model is not redistributed by CuspAI. Two routes to run it with <em>k</em>UPS: (1) download the PyTorch checkpoint from Hugging Face and run it natively via [`kups_relax`](#direct-pytorch-bridge) (`potential.backend: uma`); or (2) port it to JAX using [Tojax](https://github.com/cusp-ai-oss/tojax) following the instructions [here](notebooks/potentials.md#tojax-machine-learned-force-fields) and run via `kups_relax` (`potential.backend: tojax`).
+> For UMA, we recommend the [native PyTorch backend](#direct-pytorch-bridge) (`potential.backend: uma`).
+> Download the [checkpoint from Meta](https://huggingface.co/facebook/UMA) because CuspAI does not redistribute it.
+> [UMA Nitro](https://facebookresearch.github.io/fairchem/ase-calculator#uma-nitro) targets one system on one GPU.
+>
+> With a [Tojax export](notebooks/potentials.md#tojax-machine-learned-force-fields), all systems in a batch share the exported UMA task.
+> Set `potential.task_name` to match that task.
+> Some exports reuse the first system’s weights, so the systems must have the same composition, charge and spin multiplicity.
+> [Tojax issue 22](https://github.com/cusp-ai-oss/tojax/issues/22) reports incorrect energies and zero forces after the first system in mixed batches.
 
 Any `potential.model_path:` field accepts either an `hf://<owner>/<repo>/<filename>` URI (fetched via `huggingface_hub.hf_hub_download` and cached on first use) or a local filesystem path to a Tojax-exported `.zip`:
 
@@ -235,7 +242,8 @@ The `hf://` scheme requires the optional `huggingface_hub` dependency: `pip inst
 
 ## Direct PyTorch Bridge
 
-The `mace` and `uma` backends (for both `kups_relax` and `kups_md`) load native PyTorch MLFF checkpoints (no Tojax conversion) and run them from JAX via a [DLPack-based bridge](https://pytorch.org/docs/stable/dlpack.html). Functionality across the two paths is identical (forces, stress, optimisation, HDF5 trajectory output) — the differences are about *how* the model is plumbed in.
+The `mace` and `uma` backends load native PyTorch checkpoints for `kups_relax` and `kups_md`.
+They run the models from JAX via a [DLPack-based bridge](https://pytorch.org/docs/stable/dlpack.html).
 
 **Pros**
 
