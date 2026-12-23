@@ -240,6 +240,14 @@ class PatchFn[State, Changes, Move: Patch[Any]](Protocol):
     def __call__(self, key: Array, state: State, proposal: Changes) -> Move: ...
 
 
+def _weighted_choice(key: Array, probabilities: Array) -> Array:
+    # WORKAROUND: https://github.com/jax-ml/jax/issues/43731
+    # Match random.choice's draw. Strict comparison selects the first bin on a tie.
+    cumulative = jnp.cumsum(probabilities)
+    draw = cumulative[-1] * (1 - jax.random.uniform(key, dtype=cumulative.dtype))
+    return jnp.count_nonzero(cumulative < draw)
+
+
 def propose_mixed[State, Changes](
     key: Array,
     state: State,
@@ -258,7 +266,9 @@ def propose_mixed[State, Changes](
         which = jax.random.randint(next(chain), (), 0, len(propose_fns))
     else:
         probs = jnp.array(weights) / sum(weights)
-        which = jax.random.choice(next(chain), len(propose_fns), p=probs)
+        if not propose_fns or probs.shape != (len(propose_fns),):
+            raise ValueError("Expected one weight per proposal")
+        which = _weighted_choice(next(chain), probs)
     selected, log_ratio = jax.lax.switch(which, propose_fns, key, state)
     return selected, log_ratio, which
 
@@ -472,12 +482,7 @@ class SwitchPropagator[State](Propagator[State]):
         assert probabilities.size == len(self.propagators), (
             "Number of probabilities must match number of propagators"
         )
-        # Sample a propagator based on the probabilities
-        idx = jax.random.choice(
-            next(chain),
-            jnp.arange(len(self.propagators)),
-            p=probabilities / probabilities.sum(),
-        )
+        idx = _weighted_choice(next(chain), probabilities / probabilities.sum())
         return jax.lax.switch(idx, self.propagators, next(chain), state)
 
 
