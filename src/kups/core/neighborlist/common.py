@@ -69,7 +69,12 @@ def num_cells(
     # cutoff / face length, dimensionless.
     ratio = cutoff[..., None] * units.norm(systems.cell.inverse_vectors, axis=-2)
     bins = 1.0 / jnp.where(ratio < eps, 1.0, ratio)
-    return jnp.maximum(bins.astype(int), 1)
+    counts = jnp.maximum(bins.astype(int), 1)
+    # Check the batched hash range before multiplying. A single bin keeps all
+    # pairs searchable when a fine grid would wrap its 32-bit indices.
+    limit = jnp.iinfo(jnp.int32).max // max(counts.shape[0], 1)
+    fits = counts[:, 2] <= limit // counts[:, 0] // counts[:, 1]
+    return jnp.where(fits[:, None], counts, 1)
 
 
 @dataclass

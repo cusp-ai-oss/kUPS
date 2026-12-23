@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from kups.core.neighborlist.dense import DenseNearestNeighborList
 
 _SOURCE = Path(__file__).with_suffix(".cu")
+# Bound the symmetric bit matrix to 32 MiB.
+MAX_MASK_PARTICLES = 16_384
 NeighborCounts = NewType("NeighborCounts", Array)
 
 
@@ -239,8 +241,7 @@ def cuda_edges(
         order.astype(jnp.int32),
         cell.periodic,
     )
-    # Bound the symmetric bit matrix to 32 MiB.
-    if dense_mask and n <= 16384:
+    if dense_mask and n <= MAX_MASK_PARTICLES:
         pairs = search.symmetric_pairs(capacity)
     else:
         pairs = search.write_neighbors(search.count_neighbors(), capacity=capacity)

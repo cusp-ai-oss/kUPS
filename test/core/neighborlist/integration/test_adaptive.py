@@ -11,6 +11,7 @@ that the choices agree with each other on the same fixture.
 from dataclasses import replace
 from functools import partial
 from typing import Literal
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +28,9 @@ from kups.core.neighborlist import (
 )
 from kups.core.neighborlist.adaptive import AdaptiveNeighborList
 from kups.core.neighborlist.parameters import UniversalNeighborlistParameters
+from kups.core.result import as_result_function
 from kups.core.typing import ParticleId, SystemId
+from kups.core.utils import cuda
 from test.units import A
 
 from .._builders import EvalState, make_lh, make_systems, run_nl, valid_edge_set
@@ -72,6 +75,56 @@ class TestAdaptiveNeighborListEndToEnd:
             cutoffs=cutoffs,
         )
         assert _run(nl, lh, systems) == _run(ref, lh, systems)
+
+    def test_batched_search_fits_initial_capacity(self):
+        xyz = jnp.asarray(np.indices((8, 8, 16)).reshape(3, -1).T, jnp.float32) * 3.125
+        points = make_lh(jnp.repeat(xyz, 4, axis=0) * A, jnp.arange(4096) % 4)
+        lengths = jnp.tile(jnp.array([25, 25, 50], jnp.float32), (4, 1))
+        cell = PeriodicCell(OrthogonalFrame(lengths * A))
+        systems, cuts = make_systems(cell, jnp.full(4, 4, jnp.float32))
+        counts = systems.set_data(jnp.full(4, 1024))
+        params = UniversalNeighborlistParameters.estimate(
+            counts, systems, cuts, multiplier=1.2
+        )
+        nl = AdaptiveNeighborList.from_state(EvalState(points, systems, params), cuts)
+        with patch.object(cuda, "cuda_call", wraps=cuda.cuda_call) as launch:
+            result = run_nl(nl, points, systems)
+        if cuda.cuda_available():
+            assert [c.args[1] for c in launch.call_args_list] == [
+                "dense_masks",
+                "dense_write",
+            ]
+        else:
+            assert not launch.called
+        result.raise_assertion()
+        assert len(valid_edge_set(result.value)) == 6 * points.size
+        update = run_nl(nl, points, systems, points.index[:1])
+        update.raise_assertion()
+        assert len(valid_edge_set(update.value)) == 12
+
+        @jax.jit
+        @as_result_function
+        def pairs(keys):
+            return nl.pair_candidates(keys, systems, inclusion=True, exclusion=True)
+
+        batch = pairs(points)
+        batch.raise_assertion()
+        assert valid_edge_set(batch.value.edges) == valid_edge_set(result.value)
+
+    def test_large_grid_preserves_close_pair(self):
+        n = 2048
+        xyz = np.indices((16, 16, 8)).reshape(3, -1).T * 3.0 + 10
+        xyz[:2] = [[1, 900, 3000], [1.5, 900, 3000]]
+        points = make_lh(jnp.asarray(xyz, jnp.float32) * A, jnp.zeros(n, int))
+        lengths = jnp.array([[1024.25, 1024.25, 4097.25]], jnp.float32)
+        systems, cuts = make_systems(
+            PeriodicCell(OrthogonalFrame(lengths * A)), jnp.ones(1, jnp.float32)
+        )
+        params = UniversalNeighborlistParameters.estimate(
+            systems.set_data(jnp.array([n])), systems, cuts
+        )
+        nl = AdaptiveNeighborList.from_state(EvalState(points, systems, params), cuts)
+        assert _run(nl, points, systems) == {(0, 1), (1, 0)}
 
     def test_sparse_grid_fits_the_estimated_capacity(self):
         side = 13
