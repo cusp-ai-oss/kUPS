@@ -6,6 +6,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -36,9 +37,11 @@ from kups.core.propagator import (
     SwitchPropagator,
     _apply_selected,
     _cond_or_zeros,
+    _weighted_choice,
     compose_propagators,
     propagate_and_fix,
     propagator_with_assertions,
+    propose_mixed,
 )
 from kups.core.result import Result, as_result_function
 from kups.core.schedule import (
@@ -52,10 +55,10 @@ from kups.core.utils.jax import dataclass, field, key_chain
 
 # Test fixtures and helpers
 @contextmanager
-def _float32() -> Iterator[None]:
-    """Scoped float32; `jax.enable_x64` only exists from jax 0.8."""
+def _enable_x64(enabled: bool) -> Iterator[None]:
+    """Scoped precision; `jax.enable_x64` only exists from jax 0.8."""
     prev = jax.config.read("jax_enable_x64")
-    jax.config.update("jax_enable_x64", False)
+    jax.config.update("jax_enable_x64", enabled)
     try:
         yield
     finally:
@@ -246,6 +249,54 @@ class TestComposePropagators:
             compose_propagators()
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_weighted_choice_keeps_first_bin_on_tie(rng_key, dtype):
+    u = jax.random.uniform(rng_key, dtype=dtype)
+    probabilities = jnp.array([1 - u, 0, u], dtype=dtype)
+    assert jax.random.choice(rng_key, 3, p=probabilities) == 0
+    assert jax.jit(_weighted_choice)(rng_key, probabilities) == 0
+
+
+def test_weighted_choice_adds_no_loop_to_random_draw(rng_key):
+    draw = jax.jit(jax.random.uniform).lower(rng_key).as_text()
+    choice = jax.jit(_weighted_choice).lower(rng_key, jnp.ones(3) / 3).as_text()
+    assert choice.count("stablehlo.while") == draw.count("stablehlo.while")
+
+
+def _scale_move(key, x, scale=1):
+    return scale * x, Table.arange(jnp.zeros(1), label=SystemId)
+
+
+@pytest.mark.parametrize("weights", [(1.0,), (1.0, 2.0, 3.0), (0.0, 3.0, 0.0, 2.0)])
+@pytest.mark.parametrize("x64", [False, True])
+def test_weighted_proposal_matches_choice(rng_key, weights, x64):
+    moves = tuple(partial(_scale_move, scale=i + 1) for i in range(len(weights)))
+
+    def draw(key, x):
+        chain = key_chain(key)
+        next(chain)
+        probs = jnp.array(weights) / sum(weights)
+        expected = jax.random.choice(next(chain), len(weights), p=probs)
+        with jax.disable_jit():
+            value, _, which = propose_mixed(key, x, moves, weights)
+        return value, (which, expected)
+
+    with _enable_x64(x64):
+        keys = jax.random.split(rng_key, 256)
+        sample = jax.value_and_grad(draw, argnums=1, has_aux=True)
+        (values, (indices, expected)), slopes = jax.jit(jax.vmap(sample, (0, None)))(
+            keys, 2.0
+        )
+        npt.assert_array_equal(indices, expected, strict=True)
+        npt.assert_array_equal(values, 2 * (expected + 1))
+        npt.assert_array_equal(slopes, expected + 1)
+
+
+def test_weighted_proposal_rejects_missing_weight(rng_key):
+    with pytest.raises(ValueError, match="one weight per proposal"):
+        propose_mixed(rng_key, 0, (_scale_move, _scale_move), (1.0,))
+
+
 class TestMCMCPropagator:
     """Tests for MCMCPropagator class."""
 
@@ -369,7 +420,7 @@ class TestMCMCPropagator:
         A move whose log acceptance ratio is far below the smallest nonzero draw must
         still be rejected; ``log(0) = -inf`` accepted every finite ratio.
         """
-        with _float32():
+        with _enable_x64(False):
             key = jax.random.key(3155069)
             chain = key_chain(key)
             next(chain), next(chain)  # proposal and patch keys
