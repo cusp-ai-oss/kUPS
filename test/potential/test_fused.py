@@ -1733,12 +1733,12 @@ class TestAdditivePairEnergy:
 
     def test_generic_selector_can_be_consumed_in_chunks(self):
         from kups.core.neighborlist.all_dense import AllDenseSelector
-        from kups.core.neighborlist.pipeline import _prepare
+        from kups.core.neighborlist.pipeline import prepare_context
 
         state = _make_state(jax.random.key(27), (8, 4), (12.0, 10.0), n_inactive=2)
         params = (_lj_params(2, 3.0), _ewald_params(2, 3.5))
         pair = self._engine().pair
-        ctx = _prepare(state.particles, None, state.systems, None)
+        ctx = prepare_context(state.particles, None, state.systems, None)
         features = pair.features(state.particles.data)
         selector = AllDenseSelector(
             pair.cutoffs(params), FixedCapacity(state.particles.size * 4)

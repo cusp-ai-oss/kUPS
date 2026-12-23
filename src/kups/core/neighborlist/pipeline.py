@@ -147,7 +147,7 @@ def select_candidates[D: int](
     Both graph pipelines and pair evaluators use this selection phase; the
     latter retain image flags when compacting the result.
     """
-    ctx = _prepare(keys, queries, systems, queried_keys)
+    ctx = prepare_context(keys, queries, systems, queried_keys)
     batch = selector(ctx)
     keep = jnp.ones((len(batch.edges),), dtype=bool)
     for mask in masks:
@@ -172,7 +172,7 @@ class _FractionalParticles:
     exclusion: Index[ExclusionId]
 
 
-def _prepare(
+def prepare_context(
     keys: Table[ParticleId, NeighborListPoints],
     queries: Table[ParticleId, NeighborListPoints] | None,
     systems: Table[SystemId, NeighborListSystems],

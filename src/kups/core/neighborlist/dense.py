@@ -24,6 +24,7 @@ from kups.core.neighborlist.common import (
     replicate_for_images,
     required_image_capacity,
 )
+from kups.core.neighborlist.cuda import cuda_edges, supports_cuda
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.neighborlist.types import (
@@ -35,7 +36,7 @@ from kups.core.neighborlist.types import (
     PipelineContext,
 )
 from kups.core.typing import ParticleId, SystemId
-from kups.core.utils.jax import dataclass
+from kups.core.utils.jax import dataclass, is_traced
 from kups.core.utils.ops import first_true_indices
 from kups.core.utils.segment import bincount
 
@@ -57,20 +58,26 @@ class IsDenseNeighborlistParams(Protocol):
     def avg_image_candidates(self) -> int: ...
 
 
+def _dense_segments(
+    keys: Table[ParticleId, FractionalPoints],
+    queries: Table[ParticleId, FractionalPoints],
+    systems: Table[SystemId, NeighborListSystems],
+) -> tuple[Array, Array, int]:
+    # A query's own system vocabulary can be a subset of the keys' vocabulary.
+    ids = keys.data.system.indices_in(systems.keys)
+    targets = ids if queries is keys else queries.data.system.indices_in(systems.keys)
+    return ids, targets[:, None], systems.size
+
+
 def _dense_subselect(
     keys: Table[ParticleId, FractionalPoints],
     queries: Table[ParticleId, FractionalPoints],
     systems: Table[SystemId, NeighborListSystems],
     max_num_candidates: Capacity[int],
 ) -> Candidates:
-    # Bucket by system *key*, not by position in each Index's own key tuple: a query
-    # table whose system Index only spans a subset of the systems (e.g. blocking spheres
-    # present in some systems) would otherwise be paired with the wrong systems.
+    ids, targets, size = _dense_segments(keys, queries, systems)
     selection_result = subselect(
-        keys.data.system.indices_in(systems.keys),
-        queries.data.system.indices_in(systems.keys),
-        output_buffer_size=max_num_candidates,
-        num_segments=systems.size,
+        ids, targets.ravel(), output_buffer_size=max_num_candidates, num_segments=size
     )
     return Candidates(
         key_idx=Index(keys.keys, selection_result.scatter_idxs, _cls=keys.cls),
@@ -92,6 +99,10 @@ class DenseSelector:
     cutoffs: Table[SystemId, units.Length]
     max_candidates: Capacity[int]
     max_image_candidates: Capacity[int]
+
+    def segments(self, ctx: PipelineContext) -> tuple[Array, Array, int]:
+        """Group keys and queries by system."""
+        return _dense_segments(ctx.keys, ctx.query_table, ctx.systems)
 
     def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
         query = ctx.query_table
@@ -209,14 +220,35 @@ class DenseNearestNeighborList:
         queries: Table[ParticleId, NeighborListPoints] | None = None,
         queried_keys: Index[ParticleId] | None = None,
     ) -> Edges[Literal[2]]:
-        return build_dense_graph(
-            self,
-            keys,
-            systems,
-            avg_candidates=self.avg_candidates,
-            queries=queries,
-            queried_keys=queried_keys,
+        def fallback() -> Edges[Literal[2]]:
+            return build_dense_graph(
+                self,
+                keys,
+                systems,
+                avg_candidates=self.avg_candidates,
+                queries=queries,
+                queried_keys=queried_keys,
+            )
+
+        # Eager capacity repairs can enable multiple images during the call.
+        jax_limit = 4096 if keys.data.positions.dtype == jnp.float64 else 2048
+        if (
+            queries is not None
+            or queried_keys is not None
+            or (systems.size == 1 and keys.size <= jax_limit)
+            or not is_traced(keys.data.positions)
+            or not supports_cuda(self, keys, systems)
+        ):
+            return fallback()
+        dense_mask = _fits_dense_mask(keys.size, self.avg_candidates.size, 4)
+        return jax.lax.platform_dependent(
+            cuda=lambda: cuda_edges(self, keys, systems, dense_mask=dense_mask),
+            default=fallback,
         )
+
+
+def _fits_dense_mask(n: int, width: int, max_expansion: int) -> bool:
+    return 2 <= n <= max_expansion * width and n * n <= jnp.iinfo(jnp.int32).max
 
 
 def _packed_indices(keep: Array, capacity: Capacity[int]) -> tuple[Array, Array]:
@@ -267,11 +299,9 @@ def build_dense_graph(
     if (
         queries is not None
         or queried_keys is not None
-        or n < 2
         or (avg_candidates is None and systems.size != 1)
-        or n > max_expansion * width
+        or not _fits_dense_mask(n, width, max_expansion)
         or avg_image_candidates.size > width
-        or n * n > jnp.iinfo(jnp.int32).max
     ):
         return build_radius_graph(
             neighborlist, keys, systems, queries=queries, queried_keys=queried_keys
@@ -289,7 +319,12 @@ def build_dense_graph(
     required = required_image_capacity(
         n * width, (pairs * images).sum(), ((pairs > 0) & (images > 1)).any()
     )
-    avg_image_candidates.multiply(n).generate_assertion(required)
+    image_capacity = avg_image_candidates.multiply(n).generate_assertion(required)
+    if image_capacity.size > n * width:
+        # An eager capacity repair can enable periodic copies during this call.
+        return build_radius_graph(
+            neighborlist, keys, systems, queries=None, queried_keys=None
+        )
 
     frames = systems.map_data(lambda s: s.cell.frame.materialize())[points.system]
     positions = frames.to_fractional(points.positions)

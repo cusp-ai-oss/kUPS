@@ -294,10 +294,17 @@ def cond_handler(
 
     wrapped_fns = [wrap(i, fn) for i, fn in enumerate(branch_fns)]
 
-    # jax.lax.switch selects branch ``invals[0]`` (the cond/switch index) directly,
-    # matching the primitive's branch order and supporting any number of branches.
-    # Branches only append, so the incoming assertions need not be returned.
-    outvals, packed = jax.lax.switch(invals[0], wrapped_fns, base, *invals[1:])
+    platforms = bind_params.get("branches_platforms")
+    if platforms is None:
+        outvals, packed = jax.lax.switch(invals[0], wrapped_fns, base, *invals[1:])
+    else:
+        # A plain switch would lower every branch, including CUDA kernels on CPU.
+        by_platform = {
+            name: fn
+            for names, fn in zip(platforms, wrapped_fns, strict=True)
+            for name in (names or ("default",))
+        }
+        outvals, packed = jax.lax.platform_dependent(base, *invals[1:], **by_platform)
     return HandlerResult(
         AssertionContext(ctx.assertions + packer.unpack(packed)), outvals
     )
