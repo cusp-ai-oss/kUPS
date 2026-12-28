@@ -20,6 +20,7 @@ from kups.application.utils.propagate import (
 )
 from kups.core.assertion import runtime_assert
 from kups.core.lens import bind
+from kups.core.logging import StateBatch
 from kups.core.propagator import LoopPropagator
 from kups.core.utils.jax import dataclass, field
 
@@ -40,10 +41,11 @@ def _state() -> _State:
 
 
 class _Log:
-    """Logger stand-in: records ``state.value`` at each ``log`` call."""
+    """Logger stand-in: records ``state.value`` at each ``log`` or ``log_batch`` call."""
 
     def __init__(self) -> None:
         self.values: list[float] = []
+        self.batch_sizes: list[int] = []
 
     def __enter__(self) -> _Log:
         return self
@@ -55,6 +57,14 @@ class _Log:
         # Scalar samples must remain arrays, including after transfer to the host.
         assert isinstance(state.value, (Array, np.ndarray))
         self.values.append(float(state.value))
+
+    def log_batch(self, states: StateBatch[_State], start_step: int) -> None:
+        del start_step
+        self.batch_sizes.append(len(states))
+        for offset in range(len(states)):
+            sample = states[offset]
+            assert isinstance(sample.value, (Array, np.ndarray))
+            self.values.append(float(sample.value))
 
 
 def test_block_advances_block_size_steps():
@@ -124,6 +134,10 @@ def test_sampled_blocks_preserve_random_keys_and_every_frame(block_size: int):
     npt.assert_array_equal(actual.step, expected.step)
     npt.assert_array_equal(actual.value, expected.value)
     npt.assert_array_equal(actual_log.values, expected_log.values)
+    expected_sizes = [block_size] * (11 // block_size)
+    if 11 % block_size:
+        expected_sizes.append(11 % block_size)
+    assert actual_log.batch_sizes == expected_sizes
 
 
 @dataclass

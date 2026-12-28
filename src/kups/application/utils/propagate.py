@@ -20,20 +20,14 @@ from jax import Array
 
 from kups.core.assertion import check_assertions
 from kups.core.lens import View
-from kups.core.logging import Logger
+from kups.core.logging import Logger, StateBatch
 from kups.core.propagator import (
     Propagator,
     propagate_and_fix,
     propagator_with_assertions,
 )
 from kups.core.result import Result, as_result_function
-from kups.core.utils.jax import (
-    dataclass,
-    field,
-    jit,
-    key_chain,
-    no_post_init,
-)
+from kups.core.utils.jax import jit, key_chain
 from kups.core.utils.ops import where_broadcast_last
 
 __all__ = [
@@ -47,35 +41,10 @@ class CycleFunction[State](Protocol):
     def __call__(self, key: Array, state: State, /) -> Result[State, State]: ...
 
 
-@dataclass
-class CycleSamples[Sample]:
-    """Stack sample leaves without adding a time axis to indexed table metadata.
-
-    Attributes:
-        arrays: Flattened sample leaves, each with a leading cycle axis.
-        structure: Tree structure of one sample.
-    """
-
-    arrays: tuple[Array, ...]
-    structure: jax.tree_util.PyTreeDef = field(static=True)
-
-    @classmethod
-    def from_sample[T](cls, sample: T) -> CycleSamples[T]:
-        arrays, structure = jax.tree.flatten(sample)
-        return cls(tuple(arrays), structure)
-
-    def __getitem__(self, index: int) -> Sample:
-        with no_post_init():
-            # Keep zero-dimensional NumPy leaves as arrays when slicing host samples.
-            return self.structure.unflatten(
-                [array[index, ...] for array in self.arrays]
-            )
-
-
 class SampledCycleFunction[State, Sample](Protocol):
     def __call__(
         self, keys: Array, state: State, /
-    ) -> Result[State, tuple[State, CycleSamples[Sample]]]: ...
+    ) -> Result[State, tuple[State, StateBatch[Sample]]]: ...
 
 
 def make_sampled_cycle_function[State, Sample](
@@ -83,10 +52,10 @@ def make_sampled_cycle_function[State, Sample](
 ) -> SampledCycleFunction[State, Sample]:
     """Compile consecutive cycles, retaining samples instead of full state histories."""
 
-    def block(keys: Array, state: State) -> tuple[State, CycleSamples[Sample]]:
-        def step(current: State, key: Array) -> tuple[State, CycleSamples[Sample]]:
+    def block(keys: Array, state: State) -> tuple[State, StateBatch[Sample]]:
+        def step(current: State, key: Array) -> tuple[State, StateBatch[Sample]]:
             current = propagator(key, current)
-            return current, CycleSamples.from_sample(sample(current))
+            return current, StateBatch.from_state(sample(current))
 
         updated, samples = jax.lax.scan(step, state, keys)
         # A capacity repair must retry the entire block with the same keys.
@@ -123,9 +92,7 @@ def run_sampled_cycles[State, Sample](
                 raise RuntimeError(
                     "Failed to resolve sampled cycles after multiple attempts"
                 )
-            samples = jax.device_get(samples)
-            for offset in range(size):
-                logger.log(samples[offset], start + offset)
+            logger.log_batch(samples, start)
     return state
 
 
