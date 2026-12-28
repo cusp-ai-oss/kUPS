@@ -11,7 +11,7 @@ systems with graph-based atomic representations.
 import json
 import zipfile
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -23,11 +23,14 @@ from kups.core.data import Table
 from kups.core.lens import Lens, View, const_lens
 from kups.core.neighborlist import (
     NeighborList,
-    NeighborListPoints,
 )
 from kups.core.patch import IdPatch, Patch, WithPatch
 from kups.core.potential import PotentialOut
-from kups.core.typing import HasAtomicNumbers, HasCell, ParticleId, SystemId
+from kups.core.typing import (
+    HasCell,
+    ParticleId,
+    SystemId,
+)
 from kups.core.units import catalog as u
 from kups.core.utils.jax import dataclass, field, sequential_vmap_with_vjp
 from kups.core.utils.kahan import KahanSummand
@@ -38,33 +41,18 @@ from kups.potential.common.graph import (
     GraphInputConstructor,
     GraphPotentialInput,
 )
-
-
-class AtomGraphInput(TypedDict):
-    """Typed dictionary for jaxified model graph input.
-
-    Positions and cells are magnitudes in Å; the model returns energies in eV.
-    """
-
-    pos: Array  # (N, 3)
-    atomic_numbers: Array  # (N,)
-    cell: Array  # (B, 3, 3)
-    pbc: Array  # (B, 3)
-    edge_index: Array  # (2, E)
-    cell_offsets: Array  # (E, 3)
-    batch: Array  # (N,)
-    charge: Array  # (B,)
-    spin: Array  # (B,)
+from kups.potential.mliap.inputs import (
+    AtomGraphInput,
+    UMATaskName,
+    atom_graph_input,
+)
+from kups.potential.mliap.inputs import IsAtomGraphParticle as IsTojaxedParticles
 
 
 class EnergyFn(Protocol):
     """Protocol for a jaxified energy function."""
 
     def call(self, params: list[Array], data: AtomGraphInput) -> Array: ...
-
-
-class IsTojaxedParticles(NeighborListPoints, HasAtomicNumbers, Protocol):
-    """Particle data a tojaxed MLIAP reads: neighbor-list points and atomic numbers."""
 
 
 @dataclass
@@ -75,14 +63,20 @@ class TojaxedMliap:
         cutoff: Model cutoff radius.
         params: Model parameters as a list of arrays.
         model: Exported JAX model.
+        task_name: UMA task shared by all systems in the call, or ``None``.
+            Set it to the task used at export. It does not select a new task.
+            Missing spin defaults to 1 for ``omol`` and 0 for other tasks.
     """
 
     cutoff: Table[SystemId, units.Length]
     params: list[Array]
     model: export.Exported = field(static=True)
+    task_name: UMATaskName | None = field(static=True, default=None)
 
     @staticmethod
-    def from_zip_file(zip_file: str | Path) -> "TojaxedMliap":
+    def from_zip_file(
+        zip_file: str | Path, *, task_name: UMATaskName | None = None
+    ) -> "TojaxedMliap":
         """Load a jaxified model from a zip archive.
 
         Expects the archive to contain ``model.jax``, ``metadata.json``
@@ -90,6 +84,7 @@ class TojaxedMliap:
 
         Args:
             zip_file: Path to the ``.zip`` archive.
+            task_name: UMA task the archive was exported for, or ``None``.
 
         Returns:
             Loaded jaxified model.
@@ -106,6 +101,7 @@ class TojaxedMliap:
             cutoff=Table((SystemId(0),), jnp.array([cutoff], float) * u.angstrom),
             params=params,
             model=model,
+            task_name=task_name,
         )
 
     def call(self, input: AtomGraphInput) -> Array:
@@ -147,39 +143,17 @@ def tojaxed_energy(
     """
     graph = inp.graph.sorted_by_system(sort_edges=True)
 
-    n_sys = graph.systems.data.cell.vectors.shape[0] + 1
-
-    positions = jnp.pad(
-        graph.particles.data.positions.to(u.angstrom),
-        ((0, 1), (0, 0)),
-        constant_values=0,
-    )
-    atomic_numbers = jnp.pad(
-        graph.particles.data.atomic_numbers,
-        (0, 1),
-        constant_values=0,
-    )
-    batch = jnp.pad(
-        graph.particles.data.system.raw_indices,
-        (0, 1),
-        constant_values=graph.particles.data.system.num_labels,
-    )
-    cell = graph.systems.data.cell.vectors.to(u.angstrom)
-    cell = jnp.concatenate([cell, jnp.zeros((1, 3, 3))], axis=0)
-
-    edge_indices = graph.edges.indices.indices_in(graph.particles.keys)
-
-    input_dict = AtomGraphInput(
-        pos=positions,
-        atomic_numbers=atomic_numbers,
-        cell=cell,
-        pbc=jnp.ones((n_sys, 3), dtype=bool),
-        edge_index=edge_indices.T,
-        cell_offsets=graph.edges.shifts.squeeze(1),
-        batch=batch,
-        charge=jnp.zeros(n_sys),
-        spin=jnp.zeros(n_sys),
-    )
+    task = inp.parameters.task_name
+    default_spin = int(task == "omol") if task is not None else None
+    input_dict = atom_graph_input(graph, default_spin)
+    # Exported models use an extra atom and system for out-of-bounds indices.
+    input_dict["pos"] = jnp.pad(input_dict["pos"], ((0, 1), (0, 0)))
+    input_dict["atomic_numbers"] = jnp.append(input_dict["atomic_numbers"], 0)
+    input_dict["batch"] = jnp.append(input_dict["batch"], graph.systems.size)
+    input_dict["cell"] = jnp.pad(input_dict["cell"], ((0, 1), (0, 0), (0, 0)))
+    input_dict["pbc"] = jnp.ones((graph.systems.size + 1, 3), dtype=bool)
+    input_dict["charge"] = jnp.append(input_dict["charge"], 0)
+    input_dict["spin"] = jnp.append(input_dict["spin"], default_spin or 0)
     energy = sequential_vmap_with_vjp(inp.parameters.call)(input_dict) * u.eV
     energy = energy.astype(graph.particles.data.positions.dtype)
     return WithPatch(

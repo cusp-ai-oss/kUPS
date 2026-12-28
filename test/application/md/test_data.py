@@ -33,7 +33,7 @@ from kups.application.utils.particles import Particles, particles_from_arrays
 from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell, TriclinicFrame
 from kups.core.data import Index, Table
-from kups.core.typing import ExclusionId, Label, ParticleId, SystemId
+from kups.core.typing import UNSPECIFIED_SPIN, ExclusionId, Label, ParticleId, SystemId
 from kups.core.units import catalog as u
 from kups.core.units import testing
 from test.units import AMU, AMU_A_PER_FS, EV, FORCE, MOMENTUM, PRESSURE, T0, A
@@ -123,6 +123,8 @@ def test_public_builder_signature_and_export() -> None:
         "cell",
         "config",
         "key",
+        "total_charge",
+        "spin_multiplicity",
     )
     assert signature.parameters["key"].kind is inspect.Parameter.KEYWORD_ONLY
     assert signature.parameters["key"].default is None
@@ -235,11 +237,19 @@ def test_ase_wrapper_delegates_to_source_neutral_builder(
         actual_config: MdParameters,
         *,
         key: jax.Array | None = None,
+        total_charge: object = None,
+        spin_multiplicity: object = None,
     ) -> tuple[object, object]:
+        del total_charge, spin_multiplicity
         calls.append(("builder", actual_particles, actual_cell, actual_config, key))
         return expected
 
     monkeypatch.setattr(md_data, "particles_from_ase", fake_particles_from_ase)
+    monkeypatch.setattr(
+        md_data,
+        "ase_charge_and_spin",
+        lambda atoms, **_: (None, None),
+    )
     monkeypatch.setattr(
         md_data,
         "md_state_from_particles_and_cell",
@@ -507,7 +517,7 @@ def test_builder_initial_zero_state_and_pytree_contract(
     particle_leaves, particle_structure = units.tree_flatten(md_particles.data)
     system_leaves, system_structure = units.tree_flatten(systems.data)
     assert len(particle_leaves) == 9
-    assert len(system_leaves) == 5
+    assert len(system_leaves) == 7
     assert (
         type(jax.tree_util.tree_unflatten(particle_structure, particle_leaves))
         is MDParticles
@@ -651,3 +661,48 @@ def test_integrator_parameters_and_unit_conversions(
             )
         case _:
             pytest.fail(f"Unexpected integrator parameters: {type(params).__name__}")
+
+
+class TestChargeAndSpinMetadata:
+    """Per-system total_charge and spin_multiplicity flow from ASE and builders."""
+
+    def test_defaults_ase_info_overrides_and_union(
+        self, md_config: MdParameters
+    ) -> None:
+        atoms = ase.Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[10, 10, 10])
+
+        p0, s0 = md_state_from_ase(atoms, md_config)
+        npt.assert_array_equal(s0.data.total_charge, [0])
+        npt.assert_array_equal(s0.data.spin_multiplicity, [UNSPECIFIED_SPIN])
+
+        atoms.info.update(charge=-1, spin=2)
+        p1, s1 = md_state_from_ase(atoms, md_config)
+        npt.assert_array_equal(s1.data.total_charge, [-1])
+        npt.assert_array_equal(s1.data.spin_multiplicity, [2])
+
+        _, s_override = md_state_from_ase(atoms, md_config, total_charge=3)
+        npt.assert_array_equal(s_override.data.total_charge, [3])
+        npt.assert_array_equal(s_override.data.spin_multiplicity, [2])
+
+        _, combined = Table.union([p0, p1], [s0, s1])
+        npt.assert_array_equal(combined.data.total_charge, [0, -1])
+        npt.assert_array_equal(combined.data.spin_multiplicity, [UNSPECIFIED_SPIN, 2])
+
+    def test_validation_rejects_bad_dtype_shape_and_spin(self) -> None:
+        from kups.application.utils.particles import charge_and_spin
+
+        with pytest.raises(TypeError, match="integer"):
+            charge_and_spin(1, total_charge=1.5)
+        with pytest.raises(TypeError, match="integer"):
+            charge_and_spin(1, spin_multiplicity=True)
+        with pytest.raises(TypeError, match="integer"):
+            charge_and_spin(2, spin_multiplicity=[None, True])
+        with pytest.raises(ValueError, match="non-negative"):
+            charge_and_spin(2, spin_multiplicity=[None, -1])
+        with pytest.raises(ValueError, match="shape"):
+            charge_and_spin(1, total_charge=jnp.array([0, 1]))
+        with pytest.raises(ValueError, match="non-negative"):
+            charge_and_spin(1, spin_multiplicity=-1)
+        # FAIRChem non-molecular tasks (e.g. omat) set atoms.info["spin"] = 0.
+        _, zero_spin = charge_and_spin(1, spin_multiplicity=0)
+        npt.assert_array_equal(zero_spin, [0])

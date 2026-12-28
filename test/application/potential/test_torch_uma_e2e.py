@@ -340,6 +340,67 @@ def test_kups_pipeline_matches_fairchem_uma(tmp_path):
     _REQUIRES_GPU,
     reason="kUPS torch wrapper requires JAX on CUDA",
 )
+@pytest.mark.parametrize(
+    ("formula", "charge", "spin"),
+    [("H2CO", 0, 1), ("CH3", 1, 1), ("CH3", 0, 2)],
+)
+def test_kups_omol_matches_fairchem_uma(tmp_path, formula: str, charge: int, spin: int):
+    """UMA ``omol`` forwards per-system charge and spin multiplicity to match FAIRChem."""
+    import ase.build
+    from fairchem.core import FAIRChemCalculator
+    from fairchem.core.units.mlip_unit import load_predict_unit
+
+    from kups.application.potential.filter import POSITIONS_ONLY
+    from kups.application.potential.mliap.torch import make_torch_mliap_from_state
+    from kups.core.lens import identity_lens
+    from kups.core.result import as_result_function
+    from kups.potential.mliap.torch import load_uma
+
+    task_name = "omol"
+    model_path = _resolve_or_create_uma_checkpoint(tmp_path, task_name=task_name)
+    atoms = ase.build.molecule(formula)
+    atoms.set_cell([20.0, 20.0, 20.0])
+    atoms.center()
+    atoms.pbc = False
+    atoms.info.update(charge=charge, spin=spin)
+
+    pu_ref = load_predict_unit(
+        path=str(model_path), device="cuda", inference_settings="default"
+    )
+    atoms.calc = FAIRChemCalculator(pu_ref, task_name=task_name)
+    fc_energy = float(atoms.get_potential_energy())
+    fc_forces = np.asarray(atoms.get_forces())
+
+    mliap = load_uma(model_path, device="cuda", task_name=task_name)
+    particles, systems = relax_state_from_ase(atoms)
+    nl_params = UniversalNeighborlistParameters.estimate(
+        particles.data.system.counts, systems, mliap.cutoff
+    )
+    state = _TorchMliapGraphState(
+        particles=particles, systems=systems, neighborlist_params=nl_params
+    )
+    potential = make_torch_mliap_from_state(
+        identity_lens(_TorchMliapGraphState),
+        parameters=mliap,
+        gradient=POSITIONS_ONLY,
+    )
+    potential_fn = as_result_function(potential)
+    state = potential_fn(state, None).fix_or_raise(state)
+    out = potential_fn(state, None)
+    out.raise_assertion()
+    pot_out = out.value.data
+
+    kups_energy = float(pot_out.total_energies.data.to(EV).sum())
+    kups_forces = -np.asarray(pot_out.gradients.positions.data.to(FORCE))
+    np.testing.assert_allclose(kups_energy, fc_energy, atol=1e-4, rtol=1e-5)
+    np.testing.assert_allclose(kups_forces, fc_forces, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    _REQUIRES_GPU,
+    reason="kUPS torch wrapper requires JAX on CUDA",
+)
 def test_padding_rows_and_idle_slots_do_not_change_results(tmp_path):
     """A structure in a padded slot next to an idle slot evaluates as it does alone."""
     import ase.build

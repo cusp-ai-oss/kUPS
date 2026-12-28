@@ -44,7 +44,7 @@ def _atom_graph_input(n_real_atoms: int = 3, n_real_systems: int = 1):
         "cell_offsets": cell_offsets,
         "batch": batch,
         "charge": torch.zeros(n_sys),
-        "spin": torch.zeros(n_sys),
+        "spin": torch.ones(n_sys),
     }
 
 
@@ -207,6 +207,28 @@ class TestUMAModule:
         result = module(_atom_graph_input())
         assert not result["energy"].requires_grad
         assert not result["position_gradients"].requires_grad
+
+    @pytest.mark.parametrize("task", ["omol", "omat", "oc20", "odac", "omc"])
+    def test_explicit_charge_and_spin(self, stub_fairchem, task):
+        from kups.potential.mliap.torch import UMAModule
+
+        inp = _atom_graph_input()
+        inp["charge"] = torch.tensor([2, 0])
+        inp["spin"] = torch.tensor([3, 1])
+        predictor = _FakePredictUnit()
+        UMAModule(predictor, task_name=task)(inp)
+        data = predictor.last_data
+        assert data is not None
+        torch.testing.assert_close(data["charge"], inp["charge"].float())
+        torch.testing.assert_close(data["spin"], inp["spin"].float())
+
+    def test_omol_rejects_explicit_zero_spin(self, stub_fairchem):
+        from kups.potential.mliap.torch import UMAModule
+
+        inp = _atom_graph_input()
+        inp["spin"] = torch.tensor([0, 1])
+        with pytest.raises(ValueError, match="spin_multiplicity >= 1"):
+            UMAModule(_FakePredictUnit(), task_name="omol")(inp)
 
 
 class TestLoadUMA:

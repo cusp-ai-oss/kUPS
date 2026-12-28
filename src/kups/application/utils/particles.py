@@ -21,7 +21,14 @@ from jax.typing import ArrayLike
 from kups.core import units
 from kups.core.cell import AnyPeriodicity, Cell, TriclinicFrame, to_lower_triangular
 from kups.core.data import Index, Table
-from kups.core.typing import ExclusionId, InclusionId, Label, ParticleId, SystemId
+from kups.core.typing import (
+    UNSPECIFIED_SPIN,
+    ExclusionId,
+    InclusionId,
+    Label,
+    ParticleId,
+    SystemId,
+)
 from kups.core.units import E_A, E_K, E_KG, E_M, E_S, Measured
 from kups.core.units import catalog as u
 from kups.core.utils.jax import dataclass
@@ -179,19 +186,22 @@ def particles_from_ase(
         rotates Cartesian positions into the lower-triangular frame.
     """
     if isinstance(atoms, (str, Path)):
-        return _particles_from_path(atoms)
+        particles, cell, uc_transform, _, _ = _load_ase_path(atoms)
+        return particles, cell, uc_transform
     return _particles_from_atoms(atoms)
 
 
 @cache
-def _particles_from_path(
+def _load_ase_path(
     path: str | Path,
 ) -> tuple[
     Table[ParticleId, Particles],
     Cell[AnyPeriodicity],
     Callable[[units.Length], units.Length],
+    ArrayLike | None,
+    ArrayLike | None,
 ]:
-    """Read an ASE-readable file and build cached particle data and cell."""
+    """Read an ASE-readable file once and cache its immutable geometry and charge/spin."""
     if Path(path).suffix == ".data":
         # ASE cannot detect LAMMPS data and reads .data files as RuNNer data
         frames = ase.io.iread(path, index=-1, format="lammps-data")
@@ -200,7 +210,79 @@ def _particles_from_path(
         frames = ase.io.iread(path, index=-1, store_tags=True)
     else:
         frames = ase.io.iread(path, index=-1)
-    return _particles_from_atoms(next(frames))
+    atoms = next(frames)
+    return (*_particles_from_atoms(atoms), *ase_charge_and_spin(atoms))
+
+
+type SystemIntInput = ArrayLike | Sequence[ArrayLike | None] | None
+
+
+def charge_and_spin(
+    n_systems: int,
+    *,
+    total_charge: SystemIntInput = None,
+    spin_multiplicity: SystemIntInput = None,
+) -> tuple[Array, Array]:
+    """Broadcast integer inputs. Preserve missing spins until the model selects a task.
+
+    Args:
+        n_systems: Number of systems.
+        total_charge: Integer scalar or one value per system. Missing values mean zero.
+        spin_multiplicity: Non-negative integer scalar or one value per system.
+    """
+
+    def column(name: str, value: SystemIntInput, default: int) -> Array:
+        if value is None:
+            return jnp.full(n_systems, default, dtype=int)
+        if isinstance(value, Sequence):
+            missing = np.array([x is None for x in value], dtype=bool)
+            if any(isinstance(x, (bool, np.bool_)) for x in value):
+                raise TypeError(f"{name} must have an integer dtype.")
+            arr = np.asarray([0 if x is None else x for x in value])
+        else:
+            missing = False
+            arr = np.asarray(value)
+        if arr.shape not in ((), (n_systems,)):
+            raise ValueError(
+                f"{name} must be a scalar or have shape ({n_systems},); got {arr.shape}."
+            )
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise TypeError(f"{name} must have an integer dtype; got {arr.dtype}.")
+        if name == "spin_multiplicity" and np.any(arr < 0):
+            raise ValueError("spin_multiplicity must be non-negative.")
+        values = np.where(missing, default, arr.astype(int))
+        return jnp.asarray(np.broadcast_to(values, (n_systems,)), dtype=int)
+
+    return column("total_charge", total_charge, 0), column(
+        "spin_multiplicity", spin_multiplicity, UNSPECIFIED_SPIN
+    )
+
+
+def ase_charge_and_spin(
+    atoms: ase.Atoms | str | Path,
+    *,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
+) -> tuple[ArrayLike | None, ArrayLike | None]:
+    """Select raw ``charge`` and ``spin`` from ASE ``atoms.info`` or explicit overrides.
+
+    Args:
+        atoms: ASE Atoms object, or a file path readable by ``ase.io.read``.
+        total_charge: Optional override for ``atoms.info["charge"]``.
+        spin_multiplicity: Optional override for ``atoms.info["spin"]``.
+
+    Returns:
+        Raw ``(total_charge, spin_multiplicity)`` values for ``charge_and_spin``.
+    """
+    if isinstance(atoms, (str, Path)):
+        _, _, _, info_charge, info_spin = _load_ase_path(atoms)
+    else:
+        info_charge = atoms.info.get("charge")
+        info_spin = atoms.info.get("spin")
+    return (
+        info_charge if total_charge is None else total_charge,
+        info_spin if spin_multiplicity is None else spin_multiplicity,
+    )
 
 
 def _as_jax_array(name: str, value: ArrayLike) -> Array:

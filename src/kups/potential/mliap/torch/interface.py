@@ -32,14 +32,14 @@ Requires the ``torch_dev`` dependency group: ``uv sync --group torch_dev``.
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, TypedDict, overload, override
+from typing import Any, Literal, Protocol, overload, override
 
 import jax.numpy as jnp
 import torch  # pyright: ignore[reportMissingImports]
 from jax import Array
 
 from kups.core import units
-from kups.core.cell import AnyPeriodicity, Cell
+from kups.core.cell import AnyPeriodicity, Cell, zero_gradient_cell
 from kups.core.data import Table
 from kups.core.geometry import (
     Geometry,
@@ -49,12 +49,10 @@ from kups.core.geometry import (
 from kups.core.lens import Lens, View, bind
 from kups.core.neighborlist import (
     NeighborList,
-    NeighborListPoints,
 )
 from kups.core.patch import IdPatch, Patch, WithPatch
 from kups.core.potential import EMPTY, EmptyType, Potential, PotentialOut
 from kups.core.typing import (
-    HasAtomicNumbers,
     HasCell,
     ParticleId,
     SystemId,
@@ -72,6 +70,8 @@ from kups.potential.mliap.direct import (
     filter_pullback,
     make_direct_mliap_potential,
 )
+from kups.potential.mliap.inputs import AtomGraphInput, atom_graph_input
+from kups.potential.mliap.inputs import IsAtomGraphParticle as IsTorchMliapParticles
 
 __all__ = [
     "AtomGraphInput",
@@ -156,26 +156,6 @@ def lattice_gradient_from_virial(
     return torch.linalg.solve(safe_cell_T, cell_virial)
 
 
-class AtomGraphInput(TypedDict):
-    """Universal input schema shared by all torch MLFF backends.
-
-    Mirrors the JAX [AtomGraphInput][kups.potential.mliap.tojax.AtomGraphInput].
-    Shapes use ``N`` atoms, ``B`` systems, and ``E`` edges. A backend module
-    receives only occupied systems, their atoms and the edges between them.
-    Positions and cells are magnitudes in Å.
-    """
-
-    pos: Array  # (N, 3)
-    atomic_numbers: Array  # (N,)
-    cell: Array  # (B, 3, 3)
-    pbc: Array  # (B, 3)
-    edge_index: Array  # (2, E)
-    cell_offsets: Array  # (E, 3) integer multiples of cell vectors
-    batch: Array  # (N,)
-    charge: Array  # (B,)
-    spin: Array  # (B,)
-
-
 class TorchMliapForward(Protocol):
     """Forward contract for a torch MLFF module.
 
@@ -191,12 +171,6 @@ class TorchMliapForward(Protocol):
     """
 
     def __call__(self, input: AtomGraphInput) -> dict[str, Array]: ...
-
-
-class IsTorchMliapParticles(NeighborListPoints, HasAtomicNumbers, Protocol):
-    """Particle protocol for torch MLFF models."""
-
-    ...
 
 
 class _OccupiedGraph(torch.nn.Module):
@@ -260,24 +234,29 @@ class TorchMliap:
     Attributes:
         cutoff: Per-system cutoff radius.
         wrapper: ``TorchModuleWrapper`` over the MLFF module.
+        default_spin: Spin for systems with no explicit multiplicity.
         compute_cell_gradients: Whether the module returns ``"cell_gradients"``.
     """
 
     cutoff: Table[SystemId, units.Length]
     wrapper: TorchModuleWrapper = field(static=True)
     compute_cell_gradients: bool = field(static=True, default=False)
+    default_spin: int = field(static=True, default=0)
 
     @staticmethod
     def from_module(
         module: torch.nn.Module,
         cutoff: units.Length,
         compute_cell_gradients: bool = False,
+        *,
+        default_spin: int = 0,
     ) -> TorchMliap:
         """Wrap a torch.nn.Module that returns energy and gradients.
 
         Args:
             module: torch ``nn.Module`` satisfying ``TorchMliapForward``.
             cutoff: Interaction cutoff radius.
+            default_spin: Spin for systems with no explicit multiplicity.
             compute_cell_gradients: Whether the module returns
                 ``"cell_gradients"`` for stress computation.
 
@@ -290,6 +269,7 @@ class TorchMliap:
         return TorchMliap(
             cutoff=Table((SystemId(0),), units.stack([cutoff])),
             wrapper=wrapper,
+            default_spin=default_spin,
             compute_cell_gradients=compute_cell_gradients,
         )
 
@@ -302,42 +282,6 @@ type TorchMliapInput[
     P: IsTorchMliapParticles,
     S: HasCell[AnyPeriodicity],
 ] = GraphPotentialInput[TorchMliap, P, S, Literal[2]]
-
-
-def _prepare_torch_inputs(graph: Any) -> AtomGraphInput:  # noqa: ANN401
-    """Convert a sorted kUPS graph to ``AtomGraphInput``.
-
-    Padding atoms, unused edge entries and empty systems pass through with
-    their out-of-range indices; ``TorchMliap`` drops them on the torch side,
-    where shapes may change between calls.
-
-    Args:
-        graph: ``HyperGraph`` already sorted by system.
-
-    Returns:
-        Prepared inputs in the universal schema.
-    """
-    n_sys = graph.systems.data.cell.vectors.shape[0]
-    positions = graph.particles.data.positions.to(u.angstrom)
-    atomic_numbers = graph.particles.data.atomic_numbers
-    batch = graph.particles.data.system.raw_indices
-    cell = graph.systems.data.cell.vectors.to(u.angstrom)
-    pbc = jnp.broadcast_to(
-        jnp.asarray(graph.systems.data.cell.periodic, dtype=bool), (n_sys, 3)
-    )
-    edge_indices = graph.edges.indices.indices_in(graph.particles.keys)
-
-    return AtomGraphInput(
-        pos=positions,
-        atomic_numbers=atomic_numbers,
-        cell=cell,
-        pbc=pbc,
-        edge_index=edge_indices.T,
-        cell_offsets=graph.edges.shifts.squeeze(1),
-        batch=batch,
-        charge=jnp.zeros(n_sys),
-        spin=jnp.zeros(n_sys),
-    )
 
 
 def _project_grad_onto_frame[C: Cell[Any]](cell: C, cell_grad: units.Force) -> C:
@@ -360,10 +304,10 @@ def torch_mliap_model_fn[
 ) -> WithPatch[PotentialOut[PositionsAndCell[units.Force], EmptyType], IdPatch[Any]]:
     """Run a ``TorchMliap`` on a graph input and package the result.
 
-    Always packages ``"cell_gradients"`` into a ``PositionsAndCell`` gradients
-    structure (the module must produce them); downstream consumers that only
-    need forces let XLA prune the unused cell-gradient ops. The positions
-    carry ``∂E/∂r`` and the cell frame ``∂E/∂h`` in its parameters.
+    Packages ``"position_gradients"`` and ``"cell_gradients"`` (zeros when the
+    module omits them, i.e. ``compute_cell_gradients=False``) into a
+    ``PositionsAndCell`` gradients structure. The positions carry ``∂E/∂r`` and
+    the cell frame carries ``∂E/∂h`` in its parameters.
 
     Args:
         inp: Graph potential input bundling the model and graph.
@@ -385,7 +329,7 @@ def torch_mliap_model_fn[
         .set(jnp.arange(n, dtype=sort_order.dtype))
     )
 
-    input_dict = _prepare_torch_inputs(graph)
+    input_dict = atom_graph_input(graph, inp.parameters.default_spin)
     result = inp.parameters.call(input_dict)
 
     # Torch backends may run at a different (typically lower) precision than
@@ -405,15 +349,18 @@ def torch_mliap_model_fn[
     # silently clamps to a real system, contaminating its virial.
     valid = inp.graph.particles.data.system.valid_mask
     pos_grad = units.where(valid[:, None], pos_grad, units.zeros_like(pos_grad))
-    energy_table = Table.arange(energy, label=SystemId)
+    energy_table = inp.graph.systems.set_data(energy)
 
-    cell_grad = result["cell_gradients"].astype(out_dtype) * (u.eV / u.angstrom)
-    # Project the raw ∂E/∂h onto the input frame's parameter space,
-    # preserving its type for downstream stress/relaxation consumers.
-    new_cell = _project_grad_onto_frame(inp.graph.systems.data.cell, cell_grad)
+    if "cell_gradients" in result:
+        cell_grad = result["cell_gradients"].astype(out_dtype) * (u.eV / u.angstrom)
+        # Project the raw ∂E/∂h onto the input frame's parameter space,
+        # preserving its type for downstream stress/relaxation consumers.
+        new_cell = _project_grad_onto_frame(inp.graph.systems.data.cell, cell_grad)
+    else:
+        new_cell = zero_gradient_cell(inp.graph.systems.data.cell)
     gradients = PositionsAndCellTree(
-        positions=Table(inp.graph.particles.keys, pos_grad),
-        cell=Table(inp.graph.systems.keys, new_cell),
+        positions=inp.graph.particles.set_data(pos_grad),
+        cell=inp.graph.systems.set_data(new_cell),
     )
     return WithPatch(
         PotentialOut(energy_table, gradients, EMPTY),

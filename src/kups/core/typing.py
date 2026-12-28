@@ -132,6 +132,26 @@ class HasMotifIndex(Protocol):
     def motif(self) -> Index[MotifId]: ...
 
 
+# A batch may contain both explicit spins and rows that need the model default.
+UNSPECIFIED_SPIN = -1
+
+
+@runtime_checkable
+class HasChargeAndSpin(Protocol):
+    """Protocol for systems carrying integer total charge and spin multiplicity.
+
+    Attributes:
+        total_charge: Per-system integer total charge, shape ``(n_systems,)``.
+        spin_multiplicity: Per-system spin multiplicity or ``UNSPECIFIED_SPIN``,
+            shape ``(n_systems,)``.
+    """
+
+    @property
+    def total_charge(self) -> Array: ...
+    @property
+    def spin_multiplicity(self) -> Array: ...
+
+
 @runtime_checkable
 class HasPositions(Protocol):
     """Protocol for entities with position data.

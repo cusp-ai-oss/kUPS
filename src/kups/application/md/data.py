@@ -12,11 +12,14 @@ import ase
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import ArrayLike
 from pydantic import BaseModel, field_validator
 
 from kups.application.utils.data import Scalar
 from kups.application.utils.particles import (
     Particles,
+    ase_charge_and_spin,
+    charge_and_spin,
     default_exclusion,
     particles_from_ase,
 )
@@ -205,6 +208,8 @@ class MDSystems:
             integrators that drive cell dynamics via an explicit conjugate
             momentum (e.g. BAOAB NPT Langevin); zero otherwise.
         potential_energy: Total potential energy per system, shape ``(n_systems,)``.
+        total_charge: Integer total charge per system, shape ``(n_systems,)``.
+        spin_multiplicity: Spin multiplicity per system, or ``UNSPECIFIED_SPIN``.
     """
 
     cell: Cell[Any]
@@ -212,6 +217,8 @@ class MDSystems:
     cell_gradients: Cell[Any]
     cell_momentum: units.Momentum
     potential_energy: units.Energy
+    total_charge: Array
+    spin_multiplicity: Array
 
 
 @dataclass
@@ -296,6 +303,8 @@ def md_state_from_particles_and_cell(
     config: MdParameters,
     *,
     key: Array | None = None,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
 ) -> tuple[Table[ParticleId, MDParticles], Table[SystemId, MDSystems]]:
     """Build one-system MD particle and system tables from source-neutral data.
 
@@ -310,6 +319,8 @@ def md_state_from_particles_and_cell(
             thermostat/barostat parameters.
         key: JAX PRNG key for Maxwell-Boltzmann momenta initialisation. If None,
             momenta are set to zero.
+        total_charge: Integer total charge, defaulting to 0.
+        spin_multiplicity: Spin multiplicity. The model supplies missing values.
 
     Returns:
         MD particle and system tables preserving the input particle keys and
@@ -320,6 +331,9 @@ def md_state_from_particles_and_cell(
             system reference per particle, or if ``cell.vectors`` does not
             have shape ``(3, 3)``.
     """
+    charge, spin = charge_and_spin(
+        1, total_charge=total_charge, spin_multiplicity=spin_multiplicity
+    )
     p = particles.data
     n_particles = len(particles)
     if n_particles == 0:
@@ -377,6 +391,8 @@ def md_state_from_particles_and_cell(
                 batched_cell.vectors.shape, u.amu * u.angstrom / u.fs
             ),
             potential_energy=units.zeros((1,), u.eV),
+            total_charge=charge,
+            spin_multiplicity=spin,
         ),
     )
 
@@ -388,6 +404,8 @@ def md_state_from_ase(
     config: MdParameters,
     *,
     key: Array | None = None,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
 ) -> tuple[Table[ParticleId, MDParticles], Table[SystemId, MDSystems]]:
     """Build MD particles and system data from an ASE Atoms object or file.
 
@@ -398,12 +416,20 @@ def md_state_from_ase(
             parameters.
         key: JAX PRNG key for Maxwell-Boltzmann momenta initialisation. If None,
             momenta are set to zero.
+        total_charge: Integer total charge overriding ``atoms.info["charge"]``.
+        spin_multiplicity: Spin multiplicity overriding
+            ``atoms.info["spin"]``.
 
     Returns:
         Tuple of (particles, systems) ready for use with MD integrators.
     """
     particles, cell, _ = particles_from_ase(atoms)
-    return md_state_from_particles_and_cell(particles, cell, config, key=key)
+    charge, spin = ase_charge_and_spin(
+        atoms, total_charge=total_charge, spin_multiplicity=spin_multiplicity
+    )
+    return md_state_from_particles_and_cell(
+        particles, cell, config, key=key, total_charge=charge, spin_multiplicity=spin
+    )
 
 
 def _gao_barostat_mass(

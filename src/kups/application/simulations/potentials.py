@@ -61,6 +61,7 @@ from kups.potential.classical.lennard_jones import (
     MixingRule,
 )
 from kups.potential.common.graph import POINTCLOUD_GEOMETRY
+from kups.potential.mliap.inputs import UMATaskName
 from kups.potential.mliap.tojax import TojaxedMliap
 
 if TYPE_CHECKING:
@@ -68,9 +69,6 @@ if TYPE_CHECKING:
     # (annotations are lazy strings via ``from __future__ import annotations``).
     from kups.application.potential.mliap.torch import IsTorchMliapGraphState
 
-# Inlined here (not imported from kups.potential.mliap.torch.uma) so this module
-# stays importable without the optional ``torch`` dependency.
-type UMATaskName = Literal["omat", "omol", "oc20", "odac", "omc"]
 type UMAInferenceSettings = Literal["default", "turbo", "turbo_f64"]
 
 # ``(potential, cutoff)``; the cutoff sizes the neighbor list.
@@ -238,6 +236,7 @@ class TojaxPotentialConfig(BaseModel):
 
     backend: Literal["tojax"] = "tojax"
     model_path: str | Path
+    task_name: UMATaskName | None = None
 
     def build[State, Focus: IsTojaxedGraphState](
         self,
@@ -250,7 +249,9 @@ class TojaxPotentialConfig(BaseModel):
         ] = AdaptiveNeighborList.from_state,
     ) -> BuiltPotential[State]:
         """Build the jaxified potential from the exported model."""
-        model = TojaxedMliap.from_zip_file(get_model_path(self.model_path))
+        model = TojaxedMliap.from_zip_file(
+            get_model_path(self.model_path), task_name=self.task_name
+        )
         potential = make_tojaxed_from_state(
             state_lens,
             parameters=model,
@@ -324,7 +325,7 @@ class UmaConfig(BaseModel):
             get_model_path(self.model_path),
             device=self.device,
             task_name=self.task_name,
-            compute_cell_gradients=True,
+            compute_cell_gradients=self.task_name != "omol",
             inference_settings=self.inference_settings,
         )
         potential = make_torch_mliap_from_state(

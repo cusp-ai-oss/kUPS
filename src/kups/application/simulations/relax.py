@@ -21,6 +21,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")  # for torch bac
 import jax
 import rich
 import rich.logging
+from jax.typing import ArrayLike
 from nanoargs import NanoArgs
 from pydantic import BaseModel
 
@@ -37,7 +38,10 @@ from kups.application.simulations.potentials import (
     MaceConfig,
     UmaConfig,
 )
-from kups.application.utils.particles import particles_from_ase
+from kups.application.utils.particles import (
+    ase_charge_and_spin,
+    particles_from_ase,
+)
 from kups.core.lens import identity_lens
 from kups.relaxation.config import make_optimizer
 from kups.relaxation.optimizer import ChainOptState
@@ -71,10 +75,15 @@ def run(config: Config) -> None:
     potential, cutoff = config.potential.build(state_lens, gradient)
 
     structures: list[Structure] = []
+    charges: list[ArrayLike | None] = []
+    spins: list[ArrayLike | None] = []
     for inp_file in config.inp_files:
         logging.info(f"Loading structure from {inp_file}")
         particles, cell, _ = particles_from_ase(inp_file)
+        charge, spin = ase_charge_and_spin(inp_file)
         structures.append((particles, cell))
+        charges.append(charge)
+        spins.append(spin)
 
     # Torch MLFF models need extra neighbor-list capacity headroom.
     multiplier = 2.0 if isinstance(config.potential, MaceConfig | UmaConfig) else 1.0
@@ -88,6 +97,8 @@ def run(config: Config) -> None:
         gradient,
         config.run,
         neighborlist_multiplier=multiplier,
+        total_charge=charges,
+        spin_multiplicity=spins,
     )
 
 

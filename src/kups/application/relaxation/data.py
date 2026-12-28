@@ -11,11 +11,14 @@ from typing import Annotated
 import ase
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import ArrayLike
 from pydantic import BaseModel, Field
 
 from kups.application.utils.data import Scalar
 from kups.application.utils.particles import (
     Particles,
+    ase_charge_and_spin,
+    charge_and_spin,
     default_exclusion,
     particles_from_ase,
 )
@@ -84,11 +87,15 @@ class RelaxSystems:
             convergence quantity for the cell; the atoms-ride-the-cell coupling
             is already folded in by the filter pullback.
         potential_energy: Potential energy per system, shape ``(n_systems,)``.
+        total_charge: Integer total charge per system, shape ``(n_systems,)``.
+        spin_multiplicity: Spin multiplicity per system, or ``UNSPECIFIED_SPIN``.
     """
 
     cell: Cell[AnyPeriodicity]
     cell_gradients: Cell[AnyPeriodicity]
     potential_energy: units.Energy
+    total_charge: Array
+    spin_multiplicity: Array
 
 
 @dataclass
@@ -165,7 +172,13 @@ class RelaxRunConfig(BaseModel):
     """Structures relaxed at once; further ones wait for a free slot. None relaxes all at once."""
 
 
-def relax_systems(cell: Cell[AnyPeriodicity], n_atoms: Array) -> RelaxSystems:
+def relax_systems(
+    cell: Cell[AnyPeriodicity],
+    n_atoms: Array,
+    *,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
+) -> RelaxSystems:
     """System rows with zeroed caches and cells in the log-deformation frame.
 
     ``cell_factor = n_atoms × 1 Å`` is ASE's ``exp_cell_factor``: it balances the
@@ -177,9 +190,15 @@ def relax_systems(cell: Cell[AnyPeriodicity], n_atoms: Array) -> RelaxSystems:
         cell: Cells with a plain frame, one per system; an unbatched cell gains
             a leading axis.
         n_atoms: Atom count per system, shape ``(n_systems,)``.
+        total_charge: Integer total charge, defaulting to 0.
+        spin_multiplicity: Spin multiplicity. The model supplies missing values.
     """
     if cell.vectors.ndim == 2:
         cell = cell[None]
+    n_sys = cell.vectors.shape[0]
+    charge, spin = charge_and_spin(
+        n_sys, total_charge=total_charge, spin_multiplicity=spin_multiplicity
+    )
     cell_factor = jnp.maximum(n_atoms, 1) * u.angstrom
     cell = bind(cell, lambda x: x.frame).apply(
         lambda f: DeformedFrame.from_frame(
@@ -189,9 +208,9 @@ def relax_systems(cell: Cell[AnyPeriodicity], n_atoms: Array) -> RelaxSystems:
     return RelaxSystems(
         cell=cell,
         cell_gradients=zero_gradient_cell(cell),
-        potential_energy=units.zeros(
-            cell.vectors.shape[0], u.eV, dtype=cell.vectors.dtype
-        ),
+        potential_energy=units.zeros(n_sys, u.eV, dtype=cell.vectors.dtype),
+        total_charge=charge,
+        spin_multiplicity=spin,
     )
 
 
@@ -227,7 +246,11 @@ def relax_particles(
 
 
 def relax_state_from_particles_and_cell(
-    particles: Table[ParticleId, Particles], cell: Cell[AnyPeriodicity]
+    particles: Table[ParticleId, Particles],
+    cell: Cell[AnyPeriodicity],
+    *,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
 ) -> tuple[Table[ParticleId, RelaxParticles], Table[SystemId, RelaxSystems]]:
     """Build relaxation particle and system tables from plain particles and a cell.
 
@@ -235,6 +258,8 @@ def relax_state_from_particles_and_cell(
         particles: Particles of one or more systems. Keys are preserved;
             out-of-bounds system references denote padding.
         cell: Their cells in system-key order, unbatched for a single system.
+        total_charge: Integer total charge, defaulting to 0.
+        spin_multiplicity: Spin multiplicity. The model supplies missing values.
 
     Returns:
         Tuple of ``(particles, systems)`` ready for relaxation propagators.
@@ -255,23 +280,40 @@ def relax_state_from_particles_and_cell(
             f"got {cell.vectors.shape}."
         )
     n_atoms = system.counts.data.astype(particles.data.positions.dtype)
+    systems = relax_systems(
+        cell,
+        n_atoms,
+        total_charge=total_charge,
+        spin_multiplicity=spin_multiplicity,
+    )
     return (
         particles.map_data(relax_particles),
-        Table(system.keys, relax_systems(cell, n_atoms), _cls=SystemId),
+        Table(system.keys, systems, _cls=SystemId),
     )
 
 
 def relax_state_from_ase(
     atoms: ase.Atoms | str | Path,
+    *,
+    total_charge: ArrayLike | None = None,
+    spin_multiplicity: ArrayLike | None = None,
 ) -> tuple[Table[ParticleId, RelaxParticles], Table[SystemId, RelaxSystems]]:
     """Build relaxation particle and system data from an ASE Atoms object or file.
 
     Args:
         atoms: ASE Atoms object, or a file path (str/Path) readable by
             ``ase.io.read``.
+        total_charge: Integer total charge overriding ``atoms.info["charge"]``.
+        spin_multiplicity: Spin multiplicity overriding
+            ``atoms.info["spin"]``.
 
     Returns:
         Tuple of ``(particles, systems)`` ready for relaxation propagators.
     """
     p, cell, _ = particles_from_ase(atoms)
-    return relax_state_from_particles_and_cell(p, cell)
+    charge, spin = ase_charge_and_spin(
+        atoms, total_charge=total_charge, spin_multiplicity=spin_multiplicity
+    )
+    return relax_state_from_particles_and_cell(
+        p, cell, total_charge=charge, spin_multiplicity=spin
+    )
