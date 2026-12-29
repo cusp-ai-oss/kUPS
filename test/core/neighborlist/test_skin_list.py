@@ -256,18 +256,28 @@ def test_small_skin_keeps_ordinary_edges():
         assert isinstance(state.skin_list._storage, Edges)
 
 
+def test_rows_preserve_targets_above_uint16():
+    with _x64(True):
+        keys = tuple(ParticleId(i) for i in range(65537))
+        pairs = jnp.array([[0, 65536], [65536, 0], [65537, 65537]])
+        rows, valid = PackedRows.pack(Edges(Index(keys, pairs), jnp.zeros((3, 1, 3))))
+        assert valid
+        assert rows.targets.dtype == jnp.uint32
+        npt.assert_array_equal(rows.unpack().indices.raw_indices, pairs)
+
+
 def test_packed_rows_require_exact_shifts_and_sorted_pairs():
     with _x64(True):
         keys = tuple(ParticleId(i) for i in range(4))
         pairs = jnp.array([[1, 0], [1, 2], [3, 1], [4, 4]])
-        shifts = jnp.zeros((4, 1, 3)).at[0, 0].set(jnp.array([-16.0, 0.0, 15.0]))
+        shifts = jnp.zeros((4, 1, 3)).at[0, 0].set(jnp.array([-128.0, 0.0, 127.0]))
         edges = Edges(Index(keys, pairs), shifts)
         rows, valid = PackedRows.pack(edges)
         assert valid
         npt.assert_array_equal(rows.offsets, [0, 0, 2, 2, 3])
         npt.assert_array_equal(rows.unpack().indices.raw_indices, pairs)
         npt.assert_array_equal(rows.unpack().shifts, shifts)
-        for bad in (-17.0, 16.0, 0.5, jnp.nan):
+        for bad in (-129.0, 128.0, 0.5, jnp.nan):
             assert not PackedRows.pack(
                 Edges(edges.indices, shifts.at[0, 0, 0].set(bad))
             )[1]
@@ -349,14 +359,14 @@ def test_packed_rebuild_repairs_storage(large_shift):
         rebuilt = propagate_and_fix(UPDATE, key, _moved(state, x + 0.6))
         assert isinstance(rebuilt.skin_list._storage, PackedRows)
         assert _read(rebuilt) == _searched(rebuilt)
-        moved = _moved(state, x.at[0, 0].add(20 * 9 + 0.6) if large_shift else x / 3)
+        moved = _moved(state, x.at[0, 0].add(130 * 9 + 0.6) if large_shift else x / 3)
         failed = UPDATE(key, moved)
         assert failed.failed_assertions
         assert _kept(state, failed.value)
         fixed = propagate_and_fix(UPDATE, key, moved)
         if large_shift:
             assert isinstance(fixed.skin_list._storage, Edges)
-            assert jnp.max(jnp.abs(fixed.skin_list.edges.shifts)) > 16
+            assert jnp.max(jnp.abs(fixed.skin_list.edges.shifts)) > 127
         else:
             assert isinstance(fixed.skin_list._storage, PackedRows)
             assert fixed.skin_list.parameters.avg_edges > stored.parameters.avg_edges

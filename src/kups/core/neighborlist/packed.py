@@ -23,20 +23,22 @@ from kups.core.utils.jax import dataclass, field, jit
 
 @dataclass
 class PackedRows:
-    """Store a 16-bit target and three base-32 image digits per pair.
+    """Store one target and three signed image shifts per pair.
 
     Attributes:
         keys: Particle labels in row order.
         offsets: Start of each row and the start of trailing padding.
-        codes: Target and image in each occupied slot.
+        targets: Target particle per slot, including padding.
+        shifts: Integer image shifts per slot.
     """
 
     keys: tuple[ParticleId, ...] = field(static=True)
     offsets: Array
-    codes: Array
+    targets: Array
+    shifts: Array
 
     def __len__(self) -> int:
-        return self.codes.size
+        return self.targets.size
 
     @staticmethod
     @jit
@@ -44,31 +46,26 @@ class PackedRows:
         """Return rows and whether they reproduce every slot exactly."""
         keys = edges.indices.keys
         n = len(keys)
-        assert 0 < n <= 65536 and 0 < len(edges) < 2**30
+        assert 0 < n < 2**30 and 0 < len(edges) < 2**30
         i, j = edges.indices.raw_indices.T
         shifts = edges.shifts[:, 0]
+        images = shifts.astype(jnp.int8)
         valid = (
             jnp.all(i[:-1] <= i[1:])
             & jnp.all((i >= 0) & (i <= n) & (j >= 0) & (j <= n) & ((i < n) == (j < n)))
-            & jnp.all((shifts >= -16) & (shifts < 16) & (shifts == jnp.round(shifts)))
+            & jnp.all(shifts == images.astype(shifts.dtype))
             & jnp.all((i[:, None] < n) | (shifts == 0))
         )
-        x, y, z = (shifts.astype(jnp.int32) + 16).T
-        image = x + 32 * (y + 32 * z)
-        codes = j.astype(jnp.uint32) + 65536 * image.astype(jnp.uint32)
         offsets = jnp.searchsorted(i, jnp.arange(n + 1)).astype(jnp.uint32)
-        return PackedRows(keys, offsets, codes), valid
+        return PackedRows(keys, offsets, j.astype(jnp.uint32), images), valid
 
     @jit
     def unpack(self) -> Edges[Literal[2]]:
         """Restore the original edges for queries, compaction and capacity repair."""
         slots = jnp.arange(len(self), dtype=jnp.uint32)
         i = jnp.searchsorted(self.offsets[1:], slots, side="right").astype(jnp.int64)
-        n = len(self.keys)
-        j = jnp.where(i < n, self.codes % 65536, n).astype(jnp.int64)
-        digits = (self.codes[:, None] // 65536) // jnp.array([1, 32, 1024], jnp.uint32)
-        shifts = jnp.where(i[:, None] < n, (digits % 32).astype(jnp.float64) - 16, 0)
-        return Edges(Index(self.keys, jnp.stack((i, j), axis=1)), shifts[:, None])
+        pairs = jnp.stack((i, self.targets.astype(jnp.int64)), axis=1)
+        return Edges(Index(self.keys, pairs), self.shifts[:, None].astype(jnp.float64))
 
     def read(
         self, ctx: PipelineContext, wraps: Array, cutoffs: Table[SystemId, units.Length]
@@ -78,8 +75,9 @@ class PackedRows:
         points = ctx.keys.data
         frame = ctx.systems.data.cell.frame.materialize()
         n, m = len(self.keys), len(self)
-        assert self.offsets.shape == (n + 1,) and self.codes.shape == (m,)
-        assert self.offsets.dtype == self.codes.dtype == jnp.uint32
+        assert self.offsets.shape == (n + 1,) and self.targets.shape == (m,)
+        assert self.offsets.dtype == self.targets.dtype == jnp.uint32
+        assert self.shifts.shape == (m, 3) and self.shifts.dtype == jnp.int8
         assert points.positions.shape == wraps.shape == (n, 3)
         assert points.positions.dtype == wraps.dtype == jnp.float64
         ids = jnp.where(
@@ -89,7 +87,8 @@ class PackedRows:
         )
         inputs = (
             self.offsets,
-            self.codes,
+            self.targets,
+            self.shifts,
             points.positions,
             wraps,
             ids.astype(jnp.uint32),

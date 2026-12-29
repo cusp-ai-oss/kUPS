@@ -311,7 +311,7 @@ class SkinList:
         if (
             edges.shifts.dtype == jnp.float64
             and edges.indices.raw_indices.dtype == jnp.int64
-            and 0 < particles.size <= 65536
+            and 0 < particles.size < 2**30
             and _MIN_PACKED_SLOTS <= len(edges) < 2**30
             and parameters.avg_candidates == parameters.avg_image_candidates
             and _supports_packed(particles, systems, cutoffs)
@@ -415,7 +415,12 @@ class _Capacities[State](BaseLens[State, UniversalNeighborlistParameters]):
             and value.avg_image_candidates == value.avg_candidates
             and len(rows) + grown < 2**30
         ):
-            edges = PackedRows(rows.keys, rows.offsets, jnp.pad(rows.codes, (0, grown)))
+            edges = PackedRows(
+                rows.keys,
+                rows.offsets,
+                jnp.pad(rows.targets, (0, grown), constant_values=n),
+                jnp.pad(rows.shifts, ((0, grown), (0, 0))),
+            )
         else:
             original = stored.edges
             indices = original.indices
