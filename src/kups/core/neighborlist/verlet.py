@@ -12,7 +12,7 @@
     forces = SequentialPropagator((update, PotentialAsPropagator(potential)))
 
 A [`SkinList`][kups.core.neighborlist.verlet.SkinList] holds the edges of one
-search at ``cutoff + skin`` in the state.
+search at the cutoff plus the usable skin in the state.
 [`SkinListUpdate`][kups.core.neighborlist.verlet.SkinListUpdate] searches again
 when [`skin_margin`][kups.core.neighborlist.verlet.skin_margin] reports the skin
 used up, and
@@ -68,16 +68,14 @@ def effective_build_radii(
 ) -> units.Length:
     """Per-system radius the margin counts on: ``cutoff + skin``, at most half a cell.
 
-    The list is built at ``cutoff + skin`` and holds every image of a pair in
-    that radius, but a build excludes only the minimum image of a pair in one
-    exclusion group. Two images of a pair are at least a perpendicular cell
-    length apart, so at most one lies within half of it: counting the skin up
-    to there, the excluded image stays the minimum image while the list is
-    kept. Beyond it, motion within the skin can bring a stored image of such a
-    pair inside the cutoff as the new minimum image. The cap also keeps each
-    particle's motion since the build below half a cell, which the reader needs
-    to follow its wraps. A cell that compresses mid-run thus gets a thinner
-    effective skin and more rebuilds. Vacuum has no cap.
+    A build excludes only the nearest image of a pair in one exclusion group.
+    Two images are at least a perpendicular cell length apart. Within half
+    that length, a pair cannot switch to another image inside the cutoff
+    while the list is kept. The cap also lets the reader track particle wraps.
+    Vacuum has no cap.
+
+    A radius below the cutoff forces a rebuild on every update. The search
+    still covers the full cutoff, including all required images.
 
     Args:
         cutoffs: True cutoffs, ``(n_sys,)``.
@@ -91,7 +89,20 @@ def effective_build_radii(
     limit = 0.5 * units.min(
         units.where(jnp.array(cell.periodic), perp, jnp.inf * perp.unit), axis=-1
     )
+    # Separate compilations of the cell geometry can round half a cell to
+    # opposite sides of the image threshold. Use the same guard for reuse.
+    inside = limit * (1 - 4 * jnp.finfo(perp.dtype).eps)
+    limit = units.where(limit > cutoffs, units.maximum(inside, cutoffs), limit)
     return units.minimum(cutoffs + skin, limit)
+
+
+def _search_radii(
+    cutoffs: Table[SystemId, units.Length],
+    skin: units.Length,
+    cell: Cell[AnyPeriodicity],
+) -> Table[SystemId, units.Length]:
+    usable = effective_build_radii(cutoffs.data, skin, cell)
+    return cutoffs.set_data(units.maximum(cutoffs.data, usable))
 
 
 @dataclass
@@ -208,7 +219,7 @@ def skin_margin(
 
 @dataclass
 class SkinList:
-    """Pairs within ``cutoffs + skin`` of the geometry they were built from.
+    """Pairs within the cutoff plus the usable skin at the last build.
 
     Inclusion and exclusion groups are applied at the build, so the particles of
     every reader must carry the groups the list was built with.
@@ -217,7 +228,7 @@ class SkinList:
         edges: Pairs and their image shifts at the build, padded out of bounds.
         reference: Positions and cells at the build.
         cutoffs: Largest cutoff per system of the potentials that read the list.
-        skin: Distance added to ``cutoffs`` at each build.
+        skin: Requested extra distance beyond the cutoff.
         parameters: Capacities of the build.
     """
 
@@ -241,13 +252,13 @@ class SkinList:
             particles: Particles to pair, with the groups of every reader.
             systems: Systems with their cells.
             cutoffs: Largest cutoff per system of the potentials that read the list.
-            skin: Distance added to ``cutoffs``.
+            skin: Requested extra distance beyond the cutoff.
 
         Returns:
             The skin list. It shares no array with its arguments.
         """
         cutoffs = Table.broadcast_to(cutoffs, systems)
-        radii = cutoffs.set_data(cutoffs.data + skin)
+        radii = _search_radii(cutoffs, skin, systems.data.cell)
         parameters = UniversalNeighborlistParameters.estimate(
             particles.data.system.counts, systems, radii
         )
@@ -308,7 +319,7 @@ class SkinList:
         Returns:
             The list of the new geometry, or this list.
         """
-        radii = self.cutoffs.set_data(self.cutoffs.data + self.skin)
+        radii = _search_radii(self.cutoffs, self.skin, systems.data.cell)
         build = AdaptiveNeighborList.new(state, _Capacities(lens), radii)
         built = (
             build(particles, systems),

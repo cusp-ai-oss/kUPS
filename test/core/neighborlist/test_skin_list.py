@@ -74,8 +74,7 @@ UPDATE = jax.jit(as_result_function(SkinListUpdate(LENS)))
 CELLS = {
     "cubic": 9.0 * np.eye(3),
     "triclinic": np.array([[9.0, 0.0, 0.0], [2.0, 8.5, 0.0], [1.0, -1.5, 9.5]]),
-    # between twice the cutoff and twice the build radius: the list holds
-    # several images of a pair, and half the cell caps the skin it may spend
+    # Half the cell limits the skin to 0.5 A.
     "mid": 7.0 * np.eye(3),
     # narrower than twice the cutoff: no skin to spend
     "narrow": 4.5 * np.eye(3),
@@ -131,7 +130,7 @@ def _build(
     capacities = skin_list.parameters
     if compacted:
         capacities = UniversalNeighborlistParameters.estimate(
-            system.counts, systems, cutoffs
+            system.counts, systems, cutoffs, base=1
         )
         assert capacities.avg_edges < skin_list.parameters.avg_edges
     return _State(particles, systems, capacities, skin_list)
@@ -280,9 +279,33 @@ def test_reads_the_pairs_of_a_search_after_motion_wraps_and_strain(
             assert _read(updated) == _searched(updated)
 
 
+@pytest.mark.parametrize("periodic", [PBC, SLAB, (True, False, False), VACUUM])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_build_and_rebuild_skip_images_outside_the_usable_skin(
+    periodic: tuple[bool, bool, bool], dtype: type
+) -> None:
+    with _x64(dtype == jnp.float64):
+        positions = jnp.array([[0, 0, 0], [3.125, 0, 0]] * 2, dtype)
+        state = _build(positions, CELLS["mid"], periodic, n_sys=2)
+        params = state.skin_list.parameters
+        assert params.avg_image_candidates == params.avg_candidates
+        assert len(_pairs(state, state.skin_list.edges)) == 4
+
+        moved = _moved(state, positions + 1.0)
+        result = UPDATE(jax.random.key(0), moved)
+        result.raise_assertion()
+        rebuilt = result.value
+        assert not _kept(state, rebuilt)
+        assert len(_pairs(rebuilt, rebuilt.skin_list.edges)) == 4
+
+        # Both pairs enter the cutoff without another build.
+        near = _moved(rebuilt, _positions(rebuilt).at[1::2, 0].add(-0.1875))
+        assert near.skin_list.is_complete(near.particles, near.systems)
+        assert _read(near) == _searched(near)
+
+
 def test_half_the_cell_caps_the_skin_so_an_excluded_image_stays_excluded():
-    # Two particles of one exclusion group, 3.4 A and 3.6 A apart through a
-    # 7 A cell. The 3.6 A image is stored; the 3.4 A image is excluded.
+    # The 3.4 A image is excluded. The 3.6 A image lies outside the search.
     positions = (
         _fluid(40, 7.0, jnp.float32)
         .at[:2]
