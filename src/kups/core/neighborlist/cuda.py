@@ -89,6 +89,7 @@ class CudaCandidates:
             block=128,
             out=out,
             defines=(
+                f"KUPS_EPSILON={float(jnp.finfo(jnp.float32).eps)}f",
                 f"KUPS_REAL={'float' if self.positions.dtype == jnp.float32 else 'double'}",
                 f"KUPS_PERIODIC={mask}",
                 f"KUPS_N={n}",
@@ -97,8 +98,13 @@ class CudaCandidates:
         )
 
     @property
-    def _inputs(self) -> tuple[Array, Array, Array, Array]:
-        return self.positions, self.metadata, self.geometry, self.queries
+    def _inputs(self) -> tuple[Array, Array, Array, Array, Array]:
+        packed = self.positions
+        if packed.dtype == jnp.float64:
+            # The filter bounds rounding only on [-1, 1]. Mark other values
+            # before the cast so they always take the original double path.
+            packed = jnp.where(jnp.abs(packed) <= 1, packed, 2).astype(jnp.float32)
+        return self.positions, packed, self.metadata, self.geometry, self.queries
 
     def count_neighbors(self) -> NeighborCounts:
         """Count the retained neighbors of each key."""

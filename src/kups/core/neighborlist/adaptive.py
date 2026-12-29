@@ -89,6 +89,7 @@ _CELL_LIST_CROSSOVER = 10_000
 # Express grid setup in units of a small dense search on each backend.
 _GRID_SETUP_JAX = 1024
 _GRID_SETUP_CUDA = 2048
+_GRID_SETUP_CUDA_BATCH_F64 = 2560
 
 
 def dense_cost(num_particles: int, num_systems: int) -> float:
@@ -112,11 +113,13 @@ class _CellListCost:
     def __call__(
         self, num_particles: int, num_systems: int, *, cuda: bool = False
     ) -> float:
-        # In float32 on CUDA, grid launch overhead dominates across the batch.
-        setup = dense_cost(
-            _GRID_SETUP_CUDA if cuda else _GRID_SETUP_JAX,
-            1 if cuda and self.single_precision else num_systems,
-        )
+        # A single small float64 system uses the JAX dense search. Batched
+        # CUDA searches share one grid launch and filter pairs in float32.
+        setup = dense_cost(_GRID_SETUP_JAX, num_systems)
+        if cuda and self.single_precision:
+            setup = _GRID_SETUP_CUDA**2
+        elif cuda and num_systems > 1:
+            setup = _GRID_SETUP_CUDA_BATCH_F64**2
         grid = num_systems * self.cells
         # A cell candidate needs a grid lookup and a pair check.
         pairs = 2 * num_particles * self.candidates

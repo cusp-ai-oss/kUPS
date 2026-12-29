@@ -5,26 +5,62 @@ using Real = KUPS_REAL;
 constexpr unsigned N = KUPS_N;
 constexpr unsigned QUERY_SIZE = KUPS_QUERY_SIZE;
 constexpr unsigned PERIODIC = KUPS_PERIODIC;
+constexpr float EPSILON = KUPS_EPSILON;
 
-__device__ bool within_cutoff(const Real* positions, unsigned i, unsigned j,
-                              const Real* cell) {
+template<class T>
+__device__ __forceinline__ T squared_distance(const T* d, const Real* cell) {
+    T distance2 = 0;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const T x = d[0] * T(cell[k]) + d[1] * T(cell[3 + k]) + d[2] * T(cell[6 + k]);
+        distance2 += x * x;
+    }
+    return distance2;
+}
+
+__device__ __forceinline__ bool within_cutoff(const Real* positions, const float* packed,
+                                              unsigned i, unsigned j, const Real* cell) {
+    if (sizeof(Real) == sizeof(double)) {
+        float approx[3];
+        bool safe = true;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const float a = packed[3 * i + k];
+            const float b = packed[3 * j + k];
+            safe &= fabsf(a) <= 1 && fabsf(b) <= 1;
+            const float delta = a - b;
+            approx[k] = delta;
+            if (PERIODIC & (1 << k)) {
+                approx[k] -= nearbyintf(delta);
+                // Rounding across a half-integer can change the image in a skew cell.
+                safe &= fabsf(approx[k]) < 0.5f - 8 * EPSILON;
+            }
+        }
+        const float r = sqrtf(squared_distance(approx, cell));
+        const float cutoff = sqrtf(float(cell[9]));
+        float scale = cutoff;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) scale = fmaxf(scale, fabsf(float(cell[k])));
+        // In units of epsilon * scale, each component loses at most 12
+        // from displacement rounding, 6 from the cell and 18 from the dot
+        // product. Allow sqrt(3) times this plus norm and cutoff rounding.
+        // The absolute floor covers underflow in the squared distances.
+        const float error = 128 * EPSILON * scale + 1e-18f;
+        if (safe && isfinite(r) && isfinite(cutoff) && fabsf(r - cutoff) > error) {
+            return r < cutoff;
+        }
+    }
     Real d[3];
     #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const Real delta = positions[3 * i + k] - positions[3 * j + k];
         d[k] = (PERIODIC & (1 << k)) ? delta - nearbyint(delta) : delta;
     }
-    Real distance2 = 0;
-    #pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const Real x = d[0] * cell[k] + d[1] * cell[3 + k] + d[2] * cell[6 + k];
-        distance2 += x * x;
-    }
-    return distance2 < cell[9];
+    return squared_distance(d, cell) < cell[9];
 }
 
 // Each warp visits a key's sorted query range twice: first to count, then to write.
-__device__ __forceinline__ void visit(const Real* positions, const int4* rows,
+__device__ __forceinline__ void visit(const Real* positions, const float* packed, const int4* rows,
     const Real* geometry, const int* queries, int* counts, const int* offsets, int2* pairs) {
     const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const unsigned lane = threadIdx.x % 32;
@@ -37,7 +73,7 @@ __device__ __forceinline__ void visit(const Real* positions, const int4* rows,
         const unsigned cursor = base + lane;
         const int j = cursor < end ? queries[cursor] : N;
         const bool hit = unsigned(j) < N && rows[j].x == row.x && rows[j].y != row.y
-                      && within_cutoff(positions, i, j, cell);
+                      && within_cutoff(positions, packed, i, j, cell);
         const unsigned mask = __ballot_sync(0xffffffff, hit);
         if (pairs && hit) {
             const unsigned slot = total + __popc(mask & ((1u << lane) - 1));
@@ -49,19 +85,19 @@ __device__ __forceinline__ void visit(const Real* positions, const int4* rows,
     if (counts && lane == 0) counts[i] = total;
 }
 
-extern "C" __global__ void count_neighbors(const Real* positions, const int4* rows,
+extern "C" __global__ void count_neighbors(const Real* positions, const float* packed, const int4* rows,
     const Real* geometry, const int* queries, int* counts) {
-    visit(positions, rows, geometry, queries, counts, nullptr, nullptr);
+    visit(positions, packed, rows, geometry, queries, counts, nullptr, nullptr);
 }
 
-extern "C" __global__ void write_neighbors(const Real* positions, const int4* rows,
+extern "C" __global__ void write_neighbors(const Real* positions, const float* packed, const int4* rows,
     const Real* geometry, const int* queries, const int* offsets, int2* pairs) {
-    visit(positions, rows, geometry, queries, nullptr, offsets, pairs);
+    visit(positions, packed, rows, geometry, queries, nullptr, offsets, pairs);
 }
 
 // A warp owns one upper-triangular 32 x 32 tile in stable system order.
 // Ballots collect rows; each lane collects the corresponding transposed row.
-extern "C" __global__ void dense_masks(const Real* positions, const int4* rows,
+extern "C" __global__ void dense_masks(const Real* positions, const float* packed, const int4* rows,
     const Real* geometry, const int* queries, unsigned* masks) {
     const unsigned a = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned b = blockIdx.x;
@@ -80,7 +116,7 @@ extern "C" __global__ void dense_masks(const Real* positions, const int4* rows,
         const bool ij = unsigned(row.z) <= q && q < unsigned(row.w);
         const bool ji = unsigned(col.z) <= p && p < unsigned(col.w);
         const bool hit = p < q && q < N && (ij || ji) && row.x == col.x && row.y != col.y
-                      && within_cutoff(positions, i, j, geometry + 10 * j);
+                      && within_cutoff(positions, packed, i, j, geometry + 10 * j);
         const unsigned hits = __ballot_sync(0xffffffff, hit && ij);
         if (lane == r) forward = hits;
         if (hit && ji) reverse |= 1u << r;
