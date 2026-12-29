@@ -253,25 +253,13 @@ def test_skin_reader_choice(slots, systems, expected):
     assert verlet._prefer_cuda_reader(slots, systems) is expected
 
 
-def test_small_skin_uses_rows():
+@pytest.mark.parametrize("wraps", [0, 130])
+def test_create_chooses_shift_width(wraps):
     with _x64(True):
-        state = _build(_fluid(80, 9, jnp.float64), CELLS["cubic"])
-        assert state.skin_list.rows.shifts.dtype == jnp.int8
-        skin = state.skin_list
-        restored = SkinList(
-            edges=skin.edges,
-            reference=skin.reference,
-            cutoffs=skin.cutoffs,
-            skin=skin.skin,
-            parameters=skin.parameters,
-        )
-        npt.assert_array_equal(restored.rows.offsets, skin.rows.offsets)
-        npt.assert_array_equal(
-            restored.edges.indices.raw_indices, skin.edges.indices.raw_indices
-        )
-        npt.assert_array_equal(
-            dataclasses.replace(skin, edges=skin.edges).edges.shifts, skin.edges.shifts
-        )
+        x = jnp.array([[0.0, 0.0, 0.0], [1.0 + 9 * wraps, 0.0, 0.0]])
+        state = _build(x, CELLS["cubic"])
+        assert state.skin_list.rows.shifts.dtype == (jnp.float64 if wraps else jnp.int8)
+        assert _read(state) == _searched(state)
 
 
 def test_rows_preserve_targets_above_uint16():

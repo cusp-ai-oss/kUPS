@@ -209,7 +209,7 @@ def skin_margin(
     return Table(systems.keys, SkinMargin(consumed, r_build - cutoff_values))
 
 
-@dataclass(init=False)
+@dataclass
 class SkinList:
     """Pairs within ``cutoffs + skin`` of the geometry they were built from.
 
@@ -229,38 +229,6 @@ class SkinList:
     cutoffs: Table[SystemId, units.Length]
     skin: units.Length
     parameters: UniversalNeighborlistParameters
-
-    # Accept the original edges= argument and the rows= field used by JAX
-    # and dataclasses.replace. Only the compressed rows are stored.
-    def __init__(  # noqa: KUP001
-        self,
-        edges: Edges[Literal[2]] | PackedRows | None = None,
-        reference: SkinReference | None = None,
-        cutoffs: Table[SystemId, units.Length] | None = None,
-        skin: units.Length | None = None,
-        parameters: UniversalNeighborlistParameters | None = None,
-        *,
-        rows: PackedRows | None = None,
-    ) -> None:
-        if edges is not None:
-            rows = (
-                edges if isinstance(edges, PackedRows) else PackedRows.from_edges(edges)
-            )
-        if (
-            rows is None
-            or reference is None
-            or cutoffs is None
-            or skin is None
-            or parameters is None
-        ):
-            raise TypeError(
-                "SkinList requires edges, reference, cutoffs, skin and parameters"
-            )
-        object.__setattr__(self, "rows", rows)
-        object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "cutoffs", cutoffs)
-        object.__setattr__(self, "skin", skin)
-        object.__setattr__(self, "parameters", parameters)
 
     @property
     def edges(self) -> Edges[Literal[2]]:
@@ -305,7 +273,8 @@ class SkinList:
             result = build(parameters)
         reference = SkinReference(particles.data.positions, systems.data.cell)
         reference, cutoffs, skin = jax.tree.map(jnp.copy, (reference, cutoffs, skin))
-        return SkinList(result.value, reference, cutoffs, skin, parameters)
+        rows = PackedRows.from_edges(result.value)
+        return SkinList(rows, reference, cutoffs, skin, parameters)
 
     def is_complete(
         self,
@@ -372,8 +341,8 @@ class SkinList:
         def select(new: Array, old: Array) -> Array:
             return jnp.where(fits, new, old)
 
-        edges, reference = jax.tree.map(select, built, (self.rows, self.reference))
-        return SkinList(edges, reference, self.cutoffs, self.skin, self.parameters)
+        rows, reference = jax.tree.map(select, built, (self.rows, self.reference))
+        return SkinList(rows, reference, self.cutoffs, self.skin, self.parameters)
 
 
 @dataclass
@@ -395,10 +364,10 @@ class _Capacities[State](BaseLens[State, UniversalNeighborlistParameters]):
         stored = self.skin_list.get(state)
         n = stored.reference.positions.shape[0]
         grown = (value.avg_edges - stored.parameters.avg_edges) * n
-        edges = stored.rows.pad(grown)
+        rows = stored.rows.pad(grown)
         return self.skin_list.set(
             state,
-            SkinList(edges, stored.reference, stored.cutoffs, stored.skin, value),
+            SkinList(rows, stored.reference, stored.cutoffs, stored.skin, value),
         )
 
 
