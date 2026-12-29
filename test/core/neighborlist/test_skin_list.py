@@ -28,6 +28,7 @@ from kups.core.neighborlist import (
     SkinListUpdate,
     SkinNeighborList,
     UniversalNeighborlistParameters,
+    verlet,
 )
 from kups.core.neighborlist.packed import PackedRows
 from kups.core.propagator import propagate_and_fix
@@ -244,10 +245,33 @@ def _kept(state: _State, updated: _State) -> bool:
     return bool(jnp.all(built == state.skin_list.reference.positions.to(A)))
 
 
+@pytest.mark.parametrize(
+    "slots,systems,expected",
+    [(262144, 1, False), (1048576, 1, False), (1048576, 4, True), (4194304, 1, True)],
+)
+def test_skin_reader_choice(slots, systems, expected):
+    assert verlet._prefer_cuda_reader(slots, systems) is expected
+
+
 def test_small_skin_uses_rows():
     with _x64(True):
         state = _build(_fluid(80, 9, jnp.float64), CELLS["cubic"])
         assert state.skin_list.rows.shifts.dtype == jnp.int8
+        skin = state.skin_list
+        restored = SkinList(
+            edges=skin.edges,
+            reference=skin.reference,
+            cutoffs=skin.cutoffs,
+            skin=skin.skin,
+            parameters=skin.parameters,
+        )
+        npt.assert_array_equal(restored.rows.offsets, skin.rows.offsets)
+        npt.assert_array_equal(
+            restored.edges.indices.raw_indices, skin.edges.indices.raw_indices
+        )
+        npt.assert_array_equal(
+            dataclasses.replace(skin, edges=skin.edges).edges.shifts, skin.edges.shifts
+        )
 
 
 def test_rows_preserve_targets_above_uint16():
@@ -282,7 +306,8 @@ def test_packed_rows_require_exact_shifts_and_sorted_pairs():
 
 @pytest.mark.skipif(not cuda.cuda_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("periodic", list(itertools.product((False, True), repeat=3)))
-def test_packed_scan_and_gradients(periodic):
+def test_packed_scan_and_gradients(periodic, monkeypatch):
+    monkeypatch.setattr(verlet, "_prefer_cuda_reader", lambda *_: True)
     with _x64(True):
         lattice = CELLS["triclinic"]
         x = _fluid(65, 8, jnp.float64)
@@ -322,7 +347,8 @@ def test_packed_scan_and_gradients(periodic):
 
 
 @pytest.mark.skipif(not cuda.cuda_available(), reason="Requires CUDA")
-def test_packed_empty_rows_write_every_slot():
+def test_packed_empty_rows_write_every_slot(monkeypatch):
+    monkeypatch.setattr(verlet, "_prefer_cuda_reader", lambda *_: True)
     with _x64(True):
         state = _build(
             _fluid(5, 8, jnp.float64), CELLS["cubic"], exclusion=jnp.zeros(5, int)

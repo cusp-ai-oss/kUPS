@@ -42,6 +42,16 @@ class PackedRows:
     def __len__(self) -> int:
         return self.targets.size
 
+    @classmethod
+    def from_edges(cls, edges: Edges[Literal[2]]) -> PackedRows:
+        """Compress build rows, retaining wide shifts when necessary."""
+        rows, valid = cls.pack(edges)
+        if not valid:
+            rows, valid = cls.pack(edges, wide=True)
+            if not valid:
+                raise ValueError("Expected sorted skin pairs with trailing padding")
+        return rows
+
     @staticmethod
     @jit(static_argnames=("wide",))
     def pack(
@@ -50,9 +60,8 @@ class PackedRows:
         """Return rows and whether they reproduce every slot exactly."""
         keys = edges.indices.keys
         n = len(keys)
-        assert (
-            n <= jnp.iinfo(jnp.uint32).max and len(edges) <= jnp.iinfo(jnp.uint32).max
-        )
+        if max(n, len(edges)) > jnp.iinfo(jnp.uint32).max:
+            raise ValueError("Skin row offsets and targets must fit uint32")
         i, j = edges.indices.raw_indices.T
         shifts = edges.shifts[:, 0]
         images = shifts if wide else shifts.astype(jnp.int8)
@@ -77,6 +86,8 @@ class PackedRows:
         )
 
     def pad(self, count: int) -> PackedRows:
+        if len(self) + count > jnp.iinfo(jnp.uint32).max:
+            raise ValueError("Skin row offsets must fit uint32")
         n = len(self.targets.keys)
         targets = self.targets.with_raw_indices(
             jnp.pad(self.targets.raw_indices, (0, count), constant_values=n)
