@@ -209,11 +209,7 @@ def skin_margin(
     return Table(systems.keys, SkinMargin(consumed, r_build - cutoff_values))
 
 
-# Small lists do not amortize the CUDA launch and packing costs.
-_MIN_PACKED_SLOTS = 1 << 19
-
-
-@dataclass(init=False)
+@dataclass
 class SkinList:
     """Pairs within ``cutoffs + skin`` of the geometry they were built from.
 
@@ -221,53 +217,23 @@ class SkinList:
     every reader must carry the groups the list was built with.
 
     Attributes:
-        edges: Pairs and their image shifts at the build, padded out of bounds.
+        rows: Pairs and their image shifts at the build, grouped by source.
         reference: Positions and cells at the build.
         cutoffs: Largest cutoff per system of the potentials that read the list.
         skin: Distance added to ``cutoffs`` at each build.
         parameters: Capacities of the build.
     """
 
-    _storage: Edges[Literal[2]] | PackedRows
+    rows: PackedRows
     reference: SkinReference
     cutoffs: Table[SystemId, units.Length]
     skin: units.Length
     parameters: UniversalNeighborlistParameters
 
-    # Preserve the public edges= constructor while JAX reconstructs _storage.
-    def __init__(  # noqa: KUP001
-        self,
-        edges: Edges[Literal[2]] | PackedRows | None = None,
-        reference: SkinReference | None = None,
-        cutoffs: Table[SystemId, units.Length] | None = None,
-        skin: units.Length | None = None,
-        parameters: UniversalNeighborlistParameters | None = None,
-        *,
-        _storage: Edges[Literal[2]] | PackedRows | None = None,
-    ) -> None:
-        storage = _storage if edges is None else edges
-        if (
-            storage is None
-            or reference is None
-            or cutoffs is None
-            or skin is None
-            or parameters is None
-        ):
-            raise TypeError(
-                "SkinList requires edges, reference, cutoffs, skin and parameters"
-            )
-        object.__setattr__(self, "_storage", storage)
-        object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "cutoffs", cutoffs)
-        object.__setattr__(self, "skin", skin)
-        object.__setattr__(self, "parameters", parameters)
-
     @property
     def edges(self) -> Edges[Literal[2]]:
         """All build slots, including padding."""
-        if isinstance(self._storage, PackedRows):
-            return self._storage.unpack()
-        return self._storage
+        return self.rows.unpack()
 
     @staticmethod
     @no_jax_tracing
@@ -307,19 +273,14 @@ class SkinList:
             result = build(parameters)
         reference = SkinReference(particles.data.positions, systems.data.cell)
         reference, cutoffs, skin = jax.tree.map(jnp.copy, (reference, cutoffs, skin))
-        edges = result.value
-        if (
-            edges.shifts.dtype == jnp.float64
-            and edges.indices.raw_indices.dtype == jnp.int64
-            and 0 < particles.size < 2**30
-            and _MIN_PACKED_SLOTS <= len(edges) < 2**30
-            and parameters.avg_candidates == parameters.avg_image_candidates
-            and _supports_packed(particles, systems, cutoffs)
-        ):
-            rows, valid = PackedRows.pack(edges)
-            if valid:
-                return SkinList(rows, reference, cutoffs, skin, parameters)
-        return SkinList(edges, reference, cutoffs, skin, parameters)
+        rows, valid = PackedRows.pack(result.value)
+        if not valid:
+            rows, valid = PackedRows.pack(result.value, wide=True)
+            if not valid:
+                raise ValueError(
+                    "Skin pairs must be grouped by source with trailing padding"
+                )
+        return SkinList(rows, reference, cutoffs, skin, parameters)
 
     def is_complete(
         self,
@@ -366,27 +327,27 @@ class SkinList:
         build = AdaptiveNeighborList.new(state, _Capacities(lens), radii)
         candidates = build(particles, systems)
         fits = check_assertions()
-        storage: Edges[Literal[2]] | PackedRows = candidates
-        if isinstance(self._storage, PackedRows):
-            storage, valid = PackedRows.pack(candidates)
+        wide = self.rows.shifts.dtype != jnp.int8
+        storage, valid = PackedRows.pack(candidates, wide=wide)
 
-            def unpack(previous: State, _: None) -> State:
-                stored = lens.get(previous)
-                return lens.focus(lambda s: s._storage).set(previous, stored.edges)
-
-            runtime_assert(
-                ~fits | valid,
-                "Rebuild needs unpacked skin edges",
-                fix_fn=unpack,
-                fix_args=None,
+        def widen(previous: State, _: None) -> State:
+            return lens.focus(lambda s: s.rows).set(
+                previous, lens.get(previous).rows.widen()
             )
-            fits &= valid
+
+        runtime_assert(
+            ~fits | valid,
+            "Invalid skin row or shift range",
+            fix_fn=None if wide else widen,
+            fix_args=None,
+        )
+        fits &= valid
         built = storage, SkinReference(particles.data.positions, systems.data.cell)
 
         def select(new: Array, old: Array) -> Array:
             return jnp.where(fits, new, old)
 
-        edges, reference = jax.tree.map(select, built, (self._storage, self.reference))
+        edges, reference = jax.tree.map(select, built, (self.rows, self.reference))
         return SkinList(edges, reference, self.cutoffs, self.skin, self.parameters)
 
 
@@ -409,24 +370,7 @@ class _Capacities[State](BaseLens[State, UniversalNeighborlistParameters]):
         stored = self.skin_list.get(state)
         n = stored.reference.positions.shape[0]
         grown = (value.avg_edges - stored.parameters.avg_edges) * n
-        rows = stored._storage
-        if (
-            isinstance(rows, PackedRows)
-            and value.avg_image_candidates == value.avg_candidates
-            and len(rows) + grown < 2**30
-        ):
-            edges = PackedRows(
-                rows.keys,
-                rows.offsets,
-                jnp.pad(rows.targets, (0, grown), constant_values=n),
-                jnp.pad(rows.shifts, ((0, grown), (0, 0))),
-            )
-        else:
-            original = stored.edges
-            indices = original.indices
-            raw = jnp.pad(indices.raw_indices, ((0, grown), (0, 0)), constant_values=n)
-            shifts = jnp.pad(original.shifts, ((0, grown), (0, 0), (0, 0)))
-            edges = Edges(indices.with_raw_indices(raw), shifts)
+        edges = stored.rows.pad(grown)
         return self.skin_list.set(
             state,
             SkinList(edges, stored.reference, stored.cutoffs, stored.skin, value),
@@ -623,7 +567,7 @@ class SkinNeighborList:
         )
         size = keys.size if queried_keys is None else queried_keys.size
         capacity = self.avg_edges.multiply(size)
-        storage = self.skin_list._storage
+        storage = self.skin_list.rows
         fits = len(storage) <= capacity.size
 
         def pipeline() -> Edges[Literal[2]]:
@@ -641,7 +585,11 @@ class SkinNeighborList:
             return reader(keys, systems, queried_keys=queried_keys)
 
         if (
-            isinstance(storage, PackedRows)
+            storage.shifts.dtype == jnp.int8
+            and storage.index_dtype == jnp.int64
+            and storage.shift_dtype == jnp.float64
+            and 0 < keys.size < 2**30
+            and 0 < len(storage) < 2**30
             and fits
             and queried_keys is None
             and _supports_packed(keys, systems, cutoffs)

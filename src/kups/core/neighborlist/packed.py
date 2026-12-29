@@ -1,7 +1,7 @@
 # Copyright 2024-2026 Cusp AI
 # SPDX-License-Identifier: Apache-2.0
 
-"""Source rows of a CUDA skin list, in build order."""
+"""Source rows of a skin list, in build order."""
 
 from __future__ import annotations
 
@@ -26,30 +26,36 @@ class PackedRows:
     """Store one target and three signed image shifts per pair.
 
     Attributes:
-        keys: Particle labels in row order.
-        offsets: Start of each row and the start of trailing padding.
         targets: Target particle per slot, including padding.
+        offsets: Start of each row and the start of trailing padding.
         shifts: Integer image shifts per slot.
+        index_dtype: Original endpoint precision.
+        shift_dtype: Original shift precision.
     """
 
-    keys: tuple[ParticleId, ...] = field(static=True)
+    targets: Index[ParticleId]
     offsets: Array
-    targets: Array
     shifts: Array
+    index_dtype: jnp.dtype = field(static=True)
+    shift_dtype: jnp.dtype = field(static=True)
 
     def __len__(self) -> int:
         return self.targets.size
 
     @staticmethod
-    @jit
-    def pack(edges: Edges[Literal[2]]) -> tuple[PackedRows, Array]:
+    @jit(static_argnames=("wide",))
+    def pack(
+        edges: Edges[Literal[2]], *, wide: bool = False
+    ) -> tuple[PackedRows, Array]:
         """Return rows and whether they reproduce every slot exactly."""
         keys = edges.indices.keys
         n = len(keys)
-        assert 0 < n < 2**30 and 0 < len(edges) < 2**30
+        assert (
+            n <= jnp.iinfo(jnp.uint32).max and len(edges) <= jnp.iinfo(jnp.uint32).max
+        )
         i, j = edges.indices.raw_indices.T
         shifts = edges.shifts[:, 0]
-        images = shifts.astype(jnp.int8)
+        images = shifts if wide else shifts.astype(jnp.int8)
         valid = (
             jnp.all(i[:-1] <= i[1:])
             & jnp.all((i >= 0) & (i <= n) & (j >= 0) & (j <= n) & ((i < n) == (j < n)))
@@ -57,26 +63,59 @@ class PackedRows:
             & jnp.all((i[:, None] < n) | (shifts == 0))
         )
         offsets = jnp.searchsorted(i, jnp.arange(n + 1)).astype(jnp.uint32)
-        return PackedRows(keys, offsets, j.astype(jnp.uint32), images), valid
+        targets = edges.indices.with_raw_indices(j.astype(jnp.uint32))
+        return PackedRows(targets, offsets, images, i.dtype, shifts.dtype), valid
+
+    def widen(self) -> PackedRows:
+        """Retain the original shift precision for large image counts."""
+        return PackedRows(
+            self.targets,
+            self.offsets,
+            self.shifts.astype(self.shift_dtype),
+            self.index_dtype,
+            self.shift_dtype,
+        )
+
+    def pad(self, count: int) -> PackedRows:
+        n = len(self.targets.keys)
+        targets = self.targets.with_raw_indices(
+            jnp.pad(self.targets.raw_indices, (0, count), constant_values=n)
+        )
+        return PackedRows(
+            targets,
+            self.offsets,
+            jnp.pad(self.shifts, ((0, count), (0, 0))),
+            self.index_dtype,
+            self.shift_dtype,
+        )
 
     @jit
     def unpack(self) -> Edges[Literal[2]]:
         """Restore the original edges for queries, compaction and capacity repair."""
-        slots = jnp.arange(len(self), dtype=jnp.uint32)
-        i = jnp.searchsorted(self.offsets[1:], slots, side="right").astype(jnp.int64)
-        pairs = jnp.stack((i, self.targets.astype(jnp.int64)), axis=1)
-        return Edges(Index(self.keys, pairs), self.shifts[:, None].astype(jnp.float64))
+        boundaries = jnp.append(self.offsets, jnp.uint32(len(self)))
+        i = jnp.repeat(
+            jnp.arange(self.offsets.size, dtype=self.index_dtype),
+            jnp.diff(boundaries).astype(self.index_dtype),
+            total_repeat_length=len(self),
+        )
+        pairs = jnp.stack(
+            (i, self.targets.raw_indices.astype(self.index_dtype)), axis=1
+        )
+        return Edges(
+            self.targets.with_raw_indices(pairs),
+            self.shifts[:, None].astype(self.shift_dtype),
+        )
 
     def read(
         self, ctx: PipelineContext, wraps: Array, cutoffs: Table[SystemId, units.Length]
     ) -> Edges[Literal[2]]:
         """Write the masked rows directly into the two output buffers."""
-        assert self.keys == ctx.edge_keys
+        assert self.targets.keys == ctx.edge_keys
         points = ctx.keys.data
         frame = ctx.systems.data.cell.frame.materialize()
-        n, m = len(self.keys), len(self)
+        n, m = len(self.targets.keys), len(self)
         assert self.offsets.shape == (n + 1,) and self.targets.shape == (m,)
-        assert self.offsets.dtype == self.targets.dtype == jnp.uint32
+        assert self.offsets.dtype == self.targets.raw_indices.dtype == jnp.uint32
         assert self.shifts.shape == (m, 3) and self.shifts.dtype == jnp.int8
         assert points.positions.shape == wraps.shape == (n, 3)
         assert points.positions.dtype == wraps.dtype == jnp.float64
@@ -87,7 +126,7 @@ class PackedRows:
         )
         inputs = (
             self.offsets,
-            self.targets,
+            self.targets.raw_indices,
             self.shifts,
             points.positions,
             wraps,
@@ -111,4 +150,4 @@ class PackedRows:
         )
         # WORKAROUND: XLA dynamic_slice_fusion drops aliased outputs in scans.
         pairs, shifts = jax.lax.optimization_barrier((pairs, shifts))
-        return Edges(Index(self.keys, pairs), shifts)
+        return Edges(self.targets.with_raw_indices(pairs), shifts)
