@@ -16,6 +16,7 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from kups.core.capacity import FixedCapacity
 from kups.core.cell import OrthogonalFrame, PeriodicCell
@@ -76,12 +77,15 @@ class TestAdaptiveNeighborListEndToEnd:
         )
         assert _run(nl, lh, systems) == _run(ref, lh, systems)
 
-    def test_batched_search_fits_initial_capacity(self):
-        xyz = jnp.asarray(np.indices((8, 8, 16)).reshape(3, -1).T, jnp.float32) * 3.125
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+    def test_batched_search_fits_initial_capacity(self, dtype):
+        if dtype == jnp.float64 and not jax.config.x64_enabled:
+            pytest.skip("Requires float64")
+        xyz = jnp.asarray(np.indices((8, 8, 16)).reshape(3, -1).T, dtype) * 3.125
         points = make_lh(jnp.repeat(xyz, 4, axis=0) * A, jnp.arange(4096) % 4)
-        lengths = jnp.tile(jnp.array([25, 25, 50], jnp.float32), (4, 1))
+        lengths = jnp.tile(jnp.array([25, 25, 50], dtype), (4, 1))
         cell = PeriodicCell(OrthogonalFrame(lengths * A))
-        systems, cuts = make_systems(cell, jnp.full(4, 4, jnp.float32))
+        systems, cuts = make_systems(cell, jnp.full(4, 4, dtype))
         counts = systems.set_data(jnp.full(4, 1024))
         params = UniversalNeighborlistParameters.estimate(
             counts, systems, cuts, multiplier=1.2
