@@ -10,6 +10,7 @@ import functools
 import itertools
 from collections.abc import Iterator
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -27,10 +28,13 @@ from kups.core.neighborlist import (
     SkinListUpdate,
     SkinNeighborList,
     UniversalNeighborlistParameters,
+    verlet,
 )
+from kups.core.neighborlist.packed import PackedRows
 from kups.core.propagator import propagate_and_fix
 from kups.core.result import as_result_function
 from kups.core.typing import ExclusionId, InclusionId, ParticleId, SystemId
+from kups.core.utils import cuda
 from kups.core.utils.jax import dataclass
 from test.units import A
 
@@ -239,6 +243,128 @@ def _read(state: _State, queried_keys: Index[ParticleId] | None = None) -> set[P
 def _kept(state: _State, updated: _State) -> bool:
     built = updated.skin_list.reference.positions.to(A)
     return bool(jnp.all(built == state.skin_list.reference.positions.to(A)))
+
+
+@pytest.fixture
+def small_packed_rows(monkeypatch):
+    monkeypatch.setattr(verlet, "_MIN_PACKED_SLOTS", 1)
+
+
+def test_small_skin_keeps_ordinary_edges():
+    with _x64(True):
+        state = _build(_fluid(80, 9, jnp.float64), CELLS["cubic"])
+        assert isinstance(state.skin_list._storage, Edges)
+
+
+def test_packed_rows_require_exact_shifts_and_sorted_pairs():
+    with _x64(True):
+        keys = tuple(ParticleId(i) for i in range(4))
+        pairs = jnp.array([[1, 0], [1, 2], [3, 1], [4, 4]])
+        shifts = jnp.zeros((4, 1, 3)).at[0, 0].set(jnp.array([-16.0, 0.0, 15.0]))
+        edges = Edges(Index(keys, pairs), shifts)
+        rows, valid = PackedRows.pack(edges)
+        assert valid
+        npt.assert_array_equal(rows.offsets, [0, 0, 2, 2, 3])
+        npt.assert_array_equal(rows.unpack().indices.raw_indices, pairs)
+        npt.assert_array_equal(rows.unpack().shifts, shifts)
+        for bad in (-17.0, 16.0, 0.5, jnp.nan):
+            assert not PackedRows.pack(
+                Edges(edges.indices, shifts.at[0, 0, 0].set(bad))
+            )[1]
+        for bad_pair in ((-1, 0), (0, 2), (1, 4), (4, 0), (5, 5)):
+            indices = Index(keys, pairs.at[1].set(jnp.array(bad_pair)))
+            assert not PackedRows.pack(Edges(indices, shifts))[1]
+
+
+@pytest.mark.skipif(not cuda.cuda_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("periodic", list(itertools.product((False, True), repeat=3)))
+@pytest.mark.usefixtures("small_packed_rows")
+def test_packed_scan_and_gradients(periodic):
+    with _x64(True):
+        lattice = CELLS["triclinic"]
+        x = _fluid(65, 8, jnp.float64)
+        directions = np.random.default_rng(9).normal(size=(31, 3))
+        shell = directions * (
+            CUTOFF / np.linalg.norm(directions, axis=1, keepdims=True)
+        )
+        x = x.at[0].set(0).at[1:32].set(shell)
+        state = _build(x, lattice, periodic, n_sys=2)
+        skin = state.skin_list
+        assert isinstance(skin._storage, PackedRows)
+        plain = dataclasses.replace(skin, edges=skin.edges)
+        moved = x.at[2].add(jnp.array(periodic, dtype=jnp.float64) @ lattice)
+
+        def evaluate(frames, stored):
+            def read(frame):
+                current = dataclasses.replace(_moved(state, frame), skin_list=stored)
+                edges = _edges(current, None).value
+                vectors = edges.difference_vectors(
+                    current.particles, current.systems
+                ).to(A)
+                return jnp.sum(vectors**2), edges
+
+            values, edges = jax.lax.map(read, frames)
+            return values.sum(), edges
+
+        fn = jax.jit(jax.value_and_grad(evaluate, has_aux=True))
+        frames = jnp.stack((x, moved))
+        with patch.object(cuda, "cuda_call", wraps=cuda.cuda_call) as launch:
+            (actual, edges), gradient = fn(frames, skin)
+        assert launch.call_args.args[1] == "mask_skin"
+        (expected, reference), baseline = fn(frames, plain)
+        npt.assert_array_equal(edges.indices.raw_indices, reference.indices.raw_indices)
+        npt.assert_array_equal(edges.shifts, reference.shifts)
+        npt.assert_array_equal(actual, expected)
+        tol = len(x) * float(jnp.finfo(x.dtype).eps)
+        npt.assert_allclose(gradient, baseline, atol=tol, rtol=tol)
+
+
+@pytest.mark.skipif(not cuda.cuda_available(), reason="Requires CUDA")
+@pytest.mark.usefixtures("small_packed_rows")
+def test_packed_empty_rows_write_every_slot():
+    with _x64(True):
+        state = _build(
+            _fluid(5, 8, jnp.float64), CELLS["cubic"], exclusion=jnp.zeros(5, int)
+        )
+        assert isinstance(state.skin_list._storage, PackedRows)
+        edges = _edges(state, None).value
+        npt.assert_array_equal(edges.indices.raw_indices, 5)
+        npt.assert_array_equal(edges.shifts, 0)
+
+
+@pytest.mark.parametrize("large_shift", [True, False])
+@pytest.mark.usefixtures("small_packed_rows")
+def test_packed_rebuild_repairs_storage(large_shift):
+    with _x64(True):
+        state = _build(_fluid(80, 9, jnp.float64), CELLS["cubic"])
+        stored = state.skin_list
+        if not cuda.cuda_available():
+            rows, valid = PackedRows.pack(stored.edges)
+            assert valid
+            stored = dataclasses.replace(stored, edges=rows)
+            state = dataclasses.replace(state, skin_list=stored)
+        assert isinstance(stored._storage, PackedRows)
+        x = _positions(state)
+        key = jax.random.key(0)
+        rebuilt = propagate_and_fix(UPDATE, key, _moved(state, x + 0.6))
+        assert isinstance(rebuilt.skin_list._storage, PackedRows)
+        assert _read(rebuilt) == _searched(rebuilt)
+        moved = _moved(state, x.at[0, 0].add(20 * 9 + 0.6) if large_shift else x / 3)
+        failed = UPDATE(key, moved)
+        assert failed.failed_assertions
+        assert _kept(state, failed.value)
+        fixed = propagate_and_fix(UPDATE, key, moved)
+        if large_shift:
+            assert isinstance(fixed.skin_list._storage, Edges)
+            assert jnp.max(jnp.abs(fixed.skin_list.edges.shifts)) > 16
+        else:
+            assert isinstance(fixed.skin_list._storage, PackedRows)
+            assert fixed.skin_list.parameters.avg_edges > stored.parameters.avg_edges
+        assert _read(fixed) == _searched(fixed)
+        queried = Index(state.particles.keys, jnp.array([3, 7]))
+        assert _read(fixed, queried) == {
+            p for p in _searched(fixed) if {3, 7}.intersection(p[:2])
+        }
 
 
 @pytest.mark.parametrize(

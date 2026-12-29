@@ -66,6 +66,7 @@ def cuda_call[T: jax.Array | tuple[jax.Array, ...]](
     grid: int | tuple[int, int, int],
     block: int | tuple[int, int, int],
     out: T,
+    overwrite: bool = False,
     defines: tuple[str, ...] = (),
 ) -> T:
     """Run a CUDA kernel and return arrays with the structure and shapes of `out`.
@@ -73,7 +74,8 @@ def cuda_call[T: jax.Array | tuple[jax.Array, ...]](
     Use a trusted `.cu` file with an `extern "C"` entry point. It receives flat
     pointers to the read-only inputs, then to the initialized output buffers.
     The caller must match the kernel's types and bounds. Launch sizes and
-    preprocessor definitions must be static at trace time.
+    preprocessor definitions must be static at trace time. With ``overwrite``,
+    the kernel must write every output element before any read.
     """
     executor = import_module(EXECUTOR_MODULE)
     source_text = Path(source).read_text()
@@ -97,7 +99,12 @@ def cuda_call[T: jax.Array | tuple[jax.Array, ...]](
     # vmap can slice them along with the inputs.
     @jax.custom_batching.sequential_vmap
     def run(initial: list[jax.Array], *args: jax.Array) -> T:
-        refs = [jax.new_ref(a.ravel()) for a in initial]
+        refs = [
+            jax.empty_ref(jax.ShapeDtypeStruct((a.size,), a.dtype))
+            if overwrite
+            else jax.new_ref(a.ravel())
+            for a in initial
+        ]
         launch(*(a.ravel() for a in args), *refs)
         return tree.unflatten(
             jax.ref.freeze(ref).reshape(a.shape)

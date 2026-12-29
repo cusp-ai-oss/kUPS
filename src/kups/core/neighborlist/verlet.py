@@ -47,8 +47,9 @@ from kups.core.neighborlist.masks import (
     InBoundsMask,
     TouchesQueriedKeysMask,
 )
+from kups.core.neighborlist.packed import PackedRows
 from kups.core.neighborlist.parameters import UniversalNeighborlistParameters
-from kups.core.neighborlist.pipeline import Pipeline
+from kups.core.neighborlist.pipeline import Pipeline, prepare_context
 from kups.core.neighborlist.types import (
     CandidateBatch,
     IsNeighborListState,
@@ -60,7 +61,9 @@ from kups.core.neighborlist.types import (
 from kups.core.propagator import Propagator
 from kups.core.result import as_result_function
 from kups.core.typing import HasPositionsAndSystemIndex, ParticleId, SystemId
+from kups.core.utils import cuda
 from kups.core.utils.jax import dataclass, field, jit, no_jax_tracing
+from kups.core.utils.math import LowerTriangularSquareMatrix
 
 
 def effective_build_radii(
@@ -206,7 +209,11 @@ def skin_margin(
     return Table(systems.keys, SkinMargin(consumed, r_build - cutoff_values))
 
 
-@dataclass
+# Small lists do not amortize the CUDA launch and packing costs.
+_MIN_PACKED_SLOTS = 1 << 19
+
+
+@dataclass(init=False)
 class SkinList:
     """Pairs within ``cutoffs + skin`` of the geometry they were built from.
 
@@ -221,11 +228,46 @@ class SkinList:
         parameters: Capacities of the build.
     """
 
-    edges: Edges[Literal[2]]
+    _storage: Edges[Literal[2]] | PackedRows
     reference: SkinReference
     cutoffs: Table[SystemId, units.Length]
     skin: units.Length
     parameters: UniversalNeighborlistParameters
+
+    # Preserve the public edges= constructor while JAX reconstructs _storage.
+    def __init__(  # noqa: KUP001
+        self,
+        edges: Edges[Literal[2]] | PackedRows | None = None,
+        reference: SkinReference | None = None,
+        cutoffs: Table[SystemId, units.Length] | None = None,
+        skin: units.Length | None = None,
+        parameters: UniversalNeighborlistParameters | None = None,
+        *,
+        _storage: Edges[Literal[2]] | PackedRows | None = None,
+    ) -> None:
+        storage = _storage if edges is None else edges
+        if (
+            storage is None
+            or reference is None
+            or cutoffs is None
+            or skin is None
+            or parameters is None
+        ):
+            raise TypeError(
+                "SkinList requires edges, reference, cutoffs, skin and parameters"
+            )
+        object.__setattr__(self, "_storage", storage)
+        object.__setattr__(self, "reference", reference)
+        object.__setattr__(self, "cutoffs", cutoffs)
+        object.__setattr__(self, "skin", skin)
+        object.__setattr__(self, "parameters", parameters)
+
+    @property
+    def edges(self) -> Edges[Literal[2]]:
+        """All build slots, including padding."""
+        if isinstance(self._storage, PackedRows):
+            return self._storage.unpack()
+        return self._storage
 
     @staticmethod
     @no_jax_tracing
@@ -265,7 +307,19 @@ class SkinList:
             result = build(parameters)
         reference = SkinReference(particles.data.positions, systems.data.cell)
         reference, cutoffs, skin = jax.tree.map(jnp.copy, (reference, cutoffs, skin))
-        return SkinList(result.value, reference, cutoffs, skin, parameters)
+        edges = result.value
+        if (
+            edges.shifts.dtype == jnp.float64
+            and edges.indices.raw_indices.dtype == jnp.int64
+            and 0 < particles.size <= 65536
+            and _MIN_PACKED_SLOTS <= len(edges) < 2**30
+            and parameters.avg_candidates == parameters.avg_image_candidates
+            and _supports_packed(particles, systems, cutoffs)
+        ):
+            rows, valid = PackedRows.pack(edges)
+            if valid:
+                return SkinList(rows, reference, cutoffs, skin, parameters)
+        return SkinList(edges, reference, cutoffs, skin, parameters)
 
     def is_complete(
         self,
@@ -310,16 +364,29 @@ class SkinList:
         """
         radii = self.cutoffs.set_data(self.cutoffs.data + self.skin)
         build = AdaptiveNeighborList.new(state, _Capacities(lens), radii)
-        built = (
-            build(particles, systems),
-            SkinReference(particles.data.positions, systems.data.cell),
-        )
+        candidates = build(particles, systems)
         fits = check_assertions()
+        storage: Edges[Literal[2]] | PackedRows = candidates
+        if isinstance(self._storage, PackedRows):
+            storage, valid = PackedRows.pack(candidates)
+
+            def unpack(previous: State, _: None) -> State:
+                stored = lens.get(previous)
+                return lens.focus(lambda s: s._storage).set(previous, stored.edges)
+
+            runtime_assert(
+                ~fits | valid,
+                "Rebuild needs unpacked skin edges",
+                fix_fn=unpack,
+                fix_args=None,
+            )
+            fits &= valid
+        built = storage, SkinReference(particles.data.positions, systems.data.cell)
 
         def select(new: Array, old: Array) -> Array:
             return jnp.where(fits, new, old)
 
-        edges, reference = jax.tree.map(select, built, (self.edges, self.reference))
+        edges, reference = jax.tree.map(select, built, (self._storage, self.reference))
         return SkinList(edges, reference, self.cutoffs, self.skin, self.parameters)
 
 
@@ -342,10 +409,19 @@ class _Capacities[State](BaseLens[State, UniversalNeighborlistParameters]):
         stored = self.skin_list.get(state)
         n = stored.reference.positions.shape[0]
         grown = (value.avg_edges - stored.parameters.avg_edges) * n
-        indices = stored.edges.indices
-        raw = jnp.pad(indices.raw_indices, ((0, grown), (0, 0)), constant_values=n)
-        shifts = jnp.pad(stored.edges.shifts, ((0, grown), (0, 0), (0, 0)))
-        edges = Edges(indices.with_raw_indices(raw), shifts)
+        rows = stored._storage
+        if (
+            isinstance(rows, PackedRows)
+            and value.avg_image_candidates == value.avg_candidates
+            and len(rows) + grown < 2**30
+        ):
+            edges = PackedRows(rows.keys, rows.offsets, jnp.pad(rows.codes, (0, grown)))
+        else:
+            original = stored.edges
+            indices = original.indices
+            raw = jnp.pad(indices.raw_indices, ((0, grown), (0, 0)), constant_values=n)
+            shifts = jnp.pad(original.shifts, ((0, grown), (0, 0), (0, 0)))
+            edges = Edges(indices.with_raw_indices(raw), shifts)
         return self.skin_list.set(
             state,
             SkinList(edges, stored.reference, stored.cutoffs, stored.skin, value),
@@ -397,6 +473,28 @@ class SkinListUpdate[State](Propagator[State]):
         return lens.set(state, jax.lax.cond(used_up, rebuilt, kept))
 
 
+def _supports_packed(
+    keys: Table[ParticleId, NeighborListPoints],
+    systems: Table[SystemId, NeighborListSystems],
+    cutoffs: Table[SystemId, units.Length],
+) -> bool:
+    if not cuda.cuda_available() or not 0 < systems.size < 2**28:
+        return False
+    frame = systems.data.cell.frame.materialize()
+    return (
+        isinstance(frame.matrix, LowerTriangularSquareMatrix)
+        and frame.unit == units.active_base().unit(units.LENGTH)
+        and frame.matrix.array.shape == (systems.size, 3, 3)
+        and frame.matrix.array.dtype == jnp.float64
+        and frame.inverse_matrix.array.dtype == jnp.float64
+        and keys.data.positions.dtype == jnp.float64
+        and keys.data.positions.shape == (keys.size, 3)
+        and keys.data.system.shape == keys.data.inclusion.shape == (keys.size,)
+        and cutoffs.data.dtype == jnp.float64
+        and cutoffs.data.shape == (systems.size,)
+    )
+
+
 @dataclass
 class FollowWrapsSelector:
     """Stored pairs, with shifts that follow the wraps of their particles.
@@ -414,11 +512,10 @@ class FollowWrapsSelector:
     candidates: Edges[Literal[2]]
     reference: SkinReference
 
-    def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
-        stored = self.candidates
-        assert stored.indices.keys == ctx.edge_keys, (
-            "Stored edges pair other particles than those of this call."
-        )
+    @staticmethod
+    def positions_and_wraps(
+        ctx: PipelineContext, reference: SkinReference
+    ) -> tuple[Array, Array]:
         positions, system = ctx.keys.data.positions, ctx.keys.data.system
         if ctx.queries is not None:
             queries = ctx.queries.data
@@ -430,14 +527,22 @@ class FollowWrapsSelector:
                 ),
             ).data
         cell = ctx.systems.data.cell
-        built = Table(ctx.systems.keys, self.reference.cell.frame.materialize())[system]
+        built = Table(ctx.systems.keys, reference.cell.frame.materialize())[system]
         wraps = cell.minimum_image_shifts(
-            built.to_fractional(self.reference.positions) - positions
+            built.to_fractional(reference.positions) - positions
         )
+        return positions, wraps
+
+    def __call__(self, ctx: PipelineContext) -> CandidateBatch[Literal[2]]:
+        stored = self.candidates
+        assert stored.indices.keys == ctx.edge_keys, (
+            "Stored edges pair other particles than those of this call."
+        )
+        positions, wraps = self.positions_and_wraps(ctx, self.reference)
         w = Table(ctx.edge_keys, wraps.astype(stored.shifts.dtype))[stored.indices]
         shifts = stored.shifts + (w[:, 1:] - w[:, :1])
         ends = Table(ctx.edge_keys, positions)[stored.indices]
-        nearest = cell.minimum_image_shifts(ends[:, 0] - ends[:, 1])
+        nearest = ctx.systems.data.cell.minimum_image_shifts(ends[:, 0] - ends[:, 1])
         return CandidateBatch(
             Edges(stored.indices, shifts), jnp.all(shifts[:, 0] == nearest, axis=-1)
         )
@@ -513,16 +618,35 @@ class SkinNeighborList:
         )
         size = keys.size if queried_keys is None else queried_keys.size
         capacity = self.avg_edges.multiply(size)
-        fits = len(self.skin_list.edges) <= capacity.size
-        pipeline = Pipeline[Literal[2]](
-            selector=FollowWrapsSelector(
-                self.skin_list.edges, self.skin_list.reference
-            ),
-            masks=(
-                InBoundsMask(),
-                DistanceCutoffMask(cutoffs),
-                TouchesQueriedKeysMask(),
-            ),
-            compactor=MaskOnlyCompactor() if fits else ReduceCompactor(capacity),
-        )
-        return pipeline(keys, systems, queried_keys=queried_keys)
+        storage = self.skin_list._storage
+        fits = len(storage) <= capacity.size
+
+        def pipeline() -> Edges[Literal[2]]:
+            reader = Pipeline[Literal[2]](
+                selector=FollowWrapsSelector(
+                    self.skin_list.edges, self.skin_list.reference
+                ),
+                masks=(
+                    InBoundsMask(),
+                    DistanceCutoffMask(cutoffs),
+                    TouchesQueriedKeysMask(),
+                ),
+                compactor=MaskOnlyCompactor() if fits else ReduceCompactor(capacity),
+            )
+            return reader(keys, systems, queried_keys=queried_keys)
+
+        if (
+            isinstance(storage, PackedRows)
+            and fits
+            and queried_keys is None
+            and _supports_packed(keys, systems, cutoffs)
+        ):
+            ctx = prepare_context(keys, None, systems, None)
+            _, wraps = FollowWrapsSelector.positions_and_wraps(
+                ctx, self.skin_list.reference
+            )
+            return jax.lax.platform_dependent(
+                cuda=lambda: storage.read(ctx, wraps.astype(jnp.float64), cutoffs),
+                default=pipeline,
+            )
+        return pipeline()
