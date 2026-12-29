@@ -1,6 +1,12 @@
 // Copyright 2024-2026 Cusp AI
 // SPDX-License-Identifier: Apache-2.0
 
+__device__ void pad_slot(longlong2* out, double* images, unsigned e) {
+    out[e] = make_longlong2(KUPS_N, KUPS_N);
+    #pragma unroll
+    for (unsigned k = 0; k < 3; ++k) images[3 * e + k] = 0;
+}
+
 // One warp per source. Each row retains its original slots, including gaps
 // left by pairs outside the physical cutoff.
 extern "C" __global__ void mask_skin(const unsigned* offsets, const unsigned* targets,
@@ -10,9 +16,7 @@ extern "C" __global__ void mask_skin(const unsigned* offsets, const unsigned* ta
     const unsigned long long tid = 1ULL * blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned i = tid / 32;
     for (auto e = offsets[KUPS_N] + tid; e < KUPS_EDGES; e += 1ULL * gridDim.x * blockDim.x) {
-        out[e] = make_longlong2(KUPS_N, KUPS_N);
-        #pragma unroll
-        for (unsigned k=0; k<3; ++k) images[3*e+k] = 0;
+        pad_slot(out, images, e);
     }
     if (i >= KUPS_N) return;
     const unsigned s = systems[i];
@@ -20,9 +24,7 @@ extern "C" __global__ void mask_skin(const unsigned* offsets, const unsigned* ta
     for (unsigned e = offsets[i] + threadIdx.x % 32; e < offsets[i+1]; e += 32) {
         const unsigned j = targets[e];
         if (s >= KUPS_SYSTEMS || j >= KUPS_N || systems[j] >= KUPS_SYSTEMS) {
-            out[e] = make_longlong2(KUPS_N, KUPS_N);
-            #pragma unroll
-            for (unsigned k=0; k<3; ++k) images[3*e+k] = 0;
+            pad_slot(out, images, e);
             continue;
         }
         double d[3], shift[3];

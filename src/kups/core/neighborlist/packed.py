@@ -14,11 +14,17 @@ from jax import Array
 
 from kups.core import units
 from kups.core.data import Index, Table
+from kups.core.lens import bind
 from kups.core.neighborlist.edges import Edges
-from kups.core.neighborlist.types import PipelineContext
+from kups.core.neighborlist.types import (
+    NeighborListPoints,
+    NeighborListSystems,
+    PipelineContext,
+)
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils import cuda
 from kups.core.utils.jax import dataclass, field, jit
+from kups.core.utils.math import LowerTriangularSquareMatrix
 
 
 @dataclass
@@ -46,10 +52,11 @@ class PackedRows:
     def from_edges(cls, edges: Edges[Literal[2]]) -> PackedRows:
         """Compress build rows, retaining wide shifts when necessary."""
         rows, valid = cls.pack(edges)
+        if valid:
+            return rows
+        rows, valid = cls.pack(edges, wide=True)
         if not valid:
-            rows, valid = cls.pack(edges, wide=True)
-            if not valid:
-                raise ValueError("Expected sorted skin pairs with trailing padding")
+            raise ValueError("Expected sorted skin pairs with trailing padding")
         return rows
 
     @staticmethod
@@ -77,13 +84,7 @@ class PackedRows:
 
     def widen(self) -> PackedRows:
         """Retain the original shift precision for large image counts."""
-        return PackedRows(
-            self.targets,
-            self.offsets,
-            self.shifts.astype(self.shift_dtype),
-            self.index_dtype,
-            self.shift_dtype,
-        )
+        return bind(self, lambda r: r.shifts).set(self.shifts.astype(self.shift_dtype))
 
     def pad(self, count: int) -> PackedRows:
         if len(self) + count > jnp.iinfo(jnp.uint32).max:
@@ -92,13 +93,8 @@ class PackedRows:
         targets = self.targets.with_raw_indices(
             jnp.pad(self.targets.raw_indices, (0, count), constant_values=n)
         )
-        return PackedRows(
-            targets,
-            self.offsets,
-            jnp.pad(self.shifts, ((0, count), (0, 0))),
-            self.index_dtype,
-            self.shift_dtype,
-        )
+        shifts = jnp.pad(self.shifts, ((0, count), (0, 0)))
+        return bind(self, lambda r: (r.targets, r.shifts)).set((targets, shifts))
 
     @jit
     def unpack(self) -> Edges[Literal[2]]:
@@ -117,7 +113,35 @@ class PackedRows:
             self.shifts[:, None].astype(self.shift_dtype),
         )
 
-    def read(
+    def supports_cuda(
+        self,
+        keys: Table[ParticleId, NeighborListPoints],
+        systems: Table[SystemId, NeighborListSystems],
+        cutoffs: Table[SystemId, units.Length],
+    ) -> bool:
+        """Check the input types and bounds required by mask_skin."""
+        if not cuda.cuda_available() or not 0 < systems.size < 2**28:
+            return False
+        frame = systems.data.cell.frame.materialize()
+        return (
+            self.shifts.dtype == jnp.int8
+            and self.index_dtype == jnp.int64
+            and self.shift_dtype == jnp.float64
+            and 0 < keys.size < 2**30
+            and 0 < len(self) < 2**30
+            and isinstance(frame.matrix, LowerTriangularSquareMatrix)
+            and frame.unit == units.active_base().unit(units.LENGTH)
+            and frame.matrix.array.shape == (systems.size, 3, 3)
+            and frame.matrix.array.dtype == jnp.float64
+            and frame.inverse_matrix.array.dtype == jnp.float64
+            and keys.data.positions.dtype == jnp.float64
+            and keys.data.positions.shape == (keys.size, 3)
+            and keys.data.system.shape == keys.data.inclusion.shape == (keys.size,)
+            and cutoffs.data.dtype == jnp.float64
+            and cutoffs.data.shape == (systems.size,)
+        )
+
+    def read_cuda(
         self, ctx: PipelineContext, wraps: Array, cutoffs: Table[SystemId, units.Length]
     ) -> Edges[Literal[2]]:
         """Write the masked rows directly into the two output buffers."""

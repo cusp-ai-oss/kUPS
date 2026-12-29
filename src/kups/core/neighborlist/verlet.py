@@ -38,7 +38,7 @@ from kups.core.assertion import check_assertions, runtime_assert
 from kups.core.capacity import Capacity, LensCapacity
 from kups.core.cell import AnyPeriodicity, Cell
 from kups.core.data import Index, Table
-from kups.core.lens import BaseLens, Lens, identity_lens, lens
+from kups.core.lens import BaseLens, Lens, bind, identity_lens, lens
 from kups.core.neighborlist.adaptive import AdaptiveNeighborList
 from kups.core.neighborlist.compact import MaskOnlyCompactor, ReduceCompactor
 from kups.core.neighborlist.edges import Edges
@@ -61,9 +61,7 @@ from kups.core.neighborlist.types import (
 from kups.core.propagator import Propagator
 from kups.core.result import as_result_function
 from kups.core.typing import HasPositionsAndSystemIndex, ParticleId, SystemId
-from kups.core.utils import cuda
 from kups.core.utils.jax import dataclass, field, jit, no_jax_tracing
-from kups.core.utils.math import LowerTriangularSquareMatrix
 
 
 def effective_build_radii(
@@ -325,9 +323,7 @@ class SkinList:
         storage, valid = PackedRows.pack(candidates, wide=wide)
 
         def widen(previous: State, _: None) -> State:
-            return lens.focus(lambda s: s.rows).set(
-                previous, lens.get(previous).rows.widen()
-            )
+            return lens.focus(lambda s: s.rows).apply(previous, PackedRows.widen)
 
         runtime_assert(
             ~fits | valid,
@@ -342,7 +338,7 @@ class SkinList:
             return jnp.where(fits, new, old)
 
         rows, reference = jax.tree.map(select, built, (self.rows, self.reference))
-        return SkinList(rows, reference, self.cutoffs, self.skin, self.parameters)
+        return bind(self, lambda s: (s.rows, s.reference)).set((rows, reference))
 
 
 @dataclass
@@ -365,9 +361,8 @@ class _Capacities[State](BaseLens[State, UniversalNeighborlistParameters]):
         n = stored.reference.positions.shape[0]
         grown = (value.avg_edges - stored.parameters.avg_edges) * n
         rows = stored.rows.pad(grown)
-        return self.skin_list.set(
-            state,
-            SkinList(rows, stored.reference, stored.cutoffs, stored.skin, value),
+        return self.skin_list.focus(lambda s: (s.rows, s.parameters)).set(
+            state, (rows, value)
         )
 
 
@@ -419,28 +414,6 @@ class SkinListUpdate[State](Propagator[State]):
 def _prefer_cuda_reader(slots: int, systems: int) -> bool:
     """A single system avoids the per-edge system lookup in the JAX reader."""
     return slots >= (2_097_152 if systems == 1 else 524_288)
-
-
-def _supports_cuda_reader(
-    keys: Table[ParticleId, NeighborListPoints],
-    systems: Table[SystemId, NeighborListSystems],
-    cutoffs: Table[SystemId, units.Length],
-) -> bool:
-    if not cuda.cuda_available() or not 0 < systems.size < 2**28:
-        return False
-    frame = systems.data.cell.frame.materialize()
-    return (
-        isinstance(frame.matrix, LowerTriangularSquareMatrix)
-        and frame.unit == units.active_base().unit(units.LENGTH)
-        and frame.matrix.array.shape == (systems.size, 3, 3)
-        and frame.matrix.array.dtype == jnp.float64
-        and frame.inverse_matrix.array.dtype == jnp.float64
-        and keys.data.positions.dtype == jnp.float64
-        and keys.data.positions.shape == (keys.size, 3)
-        and keys.data.system.shape == keys.data.inclusion.shape == (keys.size,)
-        and cutoffs.data.dtype == jnp.float64
-        and cutoffs.data.shape == (systems.size,)
-    )
 
 
 @dataclass
@@ -566,8 +539,8 @@ class SkinNeighborList:
         )
         size = keys.size if queried_keys is None else queried_keys.size
         capacity = self.avg_edges.multiply(size)
-        storage = self.skin_list.rows
-        fits = len(storage) <= capacity.size
+        rows = self.skin_list.rows
+        fits = len(rows) <= capacity.size
 
         def pipeline() -> Edges[Literal[2]]:
             reader = Pipeline[Literal[2]](
@@ -584,22 +557,17 @@ class SkinNeighborList:
             return reader(keys, systems, queried_keys=queried_keys)
 
         if (
-            storage.shifts.dtype == jnp.int8
-            and storage.index_dtype == jnp.int64
-            and storage.shift_dtype == jnp.float64
-            and 0 < keys.size < 2**30
-            and 0 < len(storage) < 2**30
-            and fits
+            fits
             and queried_keys is None
-            and _prefer_cuda_reader(len(storage), systems.size)
-            and _supports_cuda_reader(keys, systems, cutoffs)
+            and _prefer_cuda_reader(len(rows), systems.size)
+            and rows.supports_cuda(keys, systems, cutoffs)
         ):
             ctx = prepare_context(keys, None, systems, None)
             _, wraps = FollowWrapsSelector.positions_and_wraps(
                 ctx, self.skin_list.reference
             )
             return jax.lax.platform_dependent(
-                cuda=lambda: storage.read(ctx, wraps.astype(jnp.float64), cutoffs),
+                cuda=lambda: rows.read_cuda(ctx, wraps.astype(jnp.float64), cutoffs),
                 default=pipeline,
             )
         return pipeline()
