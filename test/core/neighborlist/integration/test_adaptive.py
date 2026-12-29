@@ -8,6 +8,8 @@ tests run it to confirm the dispatched implementation produces correct edges and
 that the choices agree with each other on the same fixture.
 """
 
+from dataclasses import replace
+from functools import partial
 from typing import Literal
 
 import jax
@@ -25,11 +27,10 @@ from kups.core.neighborlist import (
 )
 from kups.core.neighborlist.adaptive import AdaptiveNeighborList
 from kups.core.neighborlist.parameters import UniversalNeighborlistParameters
-from kups.core.result import as_result_function
 from kups.core.typing import ParticleId, SystemId
 from test.units import A
 
-from .._builders import EvalState, make_lh, make_systems, valid_edge_set
+from .._builders import EvalState, make_lh, make_systems, run_nl, valid_edge_set
 
 
 def _fixture(n: int = 30, cutoff: float = 3.5):
@@ -51,7 +52,7 @@ def _run(
     lh: Table[ParticleId, NeighborListPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> set[tuple[int, int]]:
-    result = jax.jit(as_result_function(nl))(keys=lh, systems=systems)
+    result = run_nl(nl, lh, systems)
     result.raise_assertion()
     return valid_edge_set(result.value)
 
@@ -71,6 +72,47 @@ class TestAdaptiveNeighborListEndToEnd:
             cutoffs=cutoffs,
         )
         assert _run(nl, lh, systems) == _run(ref, lh, systems)
+
+    def test_sparse_grid_fits_the_estimated_capacity(self):
+        side = 13
+        grid = np.arange(side**3).reshape((side,) * 3)
+        positions = jnp.asarray(np.indices(grid.shape).reshape(3, -1).T, dtype=float)
+        points = make_lh(positions * A, jnp.zeros(grid.size, dtype=int))
+        cell = PeriodicCell(OrthogonalFrame(jnp.full((1, 3), float(side)) * A))
+        systems, cutoffs = make_systems(cell, jnp.array([1.1]))
+        counts = systems.set_data(jnp.array([grid.size]))
+        params = UniversalNeighborlistParameters.estimate(counts, systems, cutoffs)
+        state = EvalState(points, systems, params)
+        nl = AdaptiveNeighborList.from_state(state, cutoffs)
+
+        assert params.avg_candidates < grid.size
+        expected = {
+            (i, j)
+            for axis in range(3)
+            for step in (-1, 1)
+            for i, j in enumerate(np.roll(grid, step, axis).flat)
+        }
+        assert _run(nl, points, systems) == expected
+
+        # Query a corner so three neighbors require periodic shifts.
+        def loss(x, search):
+            moved = points.map_data(lambda p: replace(p, positions=x * A))
+            edges = search(moved, systems, queried_keys=points.index[:1])
+            vectors = edges.difference_vectors(moved, systems).to(A)
+            return jnp.sum(vectors**2), edges
+
+        dense = DenseNearestNeighborList(
+            FixedCapacity(grid.size),
+            FixedCapacity(params.avg_edges),
+            FixedCapacity(grid.size),
+            cutoffs,
+        )
+        evaluate = jax.jit(jax.value_and_grad(loss, has_aux=True))
+        actual = evaluate(positions, nl)
+        reference = evaluate(positions, dense)
+        jax.tree.map(
+            partial(np.testing.assert_array_equal, strict=True), actual, reference
+        )
 
     def test_seeded_implementations_agree(self):
         """Every seeded implementation yields the same edge set on one fixture."""

@@ -5,7 +5,12 @@
 
 from __future__ import annotations
 
-from typing import Literal, Protocol, overload
+from typing import TYPE_CHECKING, Literal, Protocol, overload
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import Array
 
 from kups.core import units
 from kups.core.capacity import Capacity, LensCapacity
@@ -13,8 +18,11 @@ from kups.core.data import Index, Table, subselect
 from kups.core.lens import Lens, lens
 from kups.core.neighborlist.common import (
     Candidates,
+    candidate_image_counts,
     lift_query_candidates,
+    real_distance_sq,
     replicate_for_images,
+    required_image_capacity,
 )
 from kups.core.neighborlist.edges import Edges
 from kups.core.neighborlist.pipeline import build_radius_graph
@@ -28,6 +36,14 @@ from kups.core.neighborlist.types import (
 )
 from kups.core.typing import ParticleId, SystemId
 from kups.core.utils.jax import dataclass
+from kups.core.utils.ops import first_true_indices
+from kups.core.utils.segment import bincount
+
+if TYPE_CHECKING:
+    from kups.core.neighborlist.all_dense import AllDenseNearestNeighborList
+
+# Limit the working set of the CPU distance calculation.
+_TILE_PAIRS = 16_384
 
 
 class IsDenseNeighborlistParams(Protocol):
@@ -193,6 +209,142 @@ class DenseNearestNeighborList:
         queries: Table[ParticleId, NeighborListPoints] | None = None,
         queried_keys: Index[ParticleId] | None = None,
     ) -> Edges[Literal[2]]:
-        return build_radius_graph(
-            self, keys, systems, queries=queries, queried_keys=queried_keys
+        return build_dense_graph(
+            self,
+            keys,
+            systems,
+            avg_candidates=self.avg_candidates,
+            queries=queries,
+            queried_keys=queried_keys,
         )
+
+
+def _packed_indices(keep: Array, capacity: Capacity[int]) -> tuple[Array, Array]:
+    """Expand occupied bytes in row order, scanning one count per eight pairs."""
+    packed = jnp.packbits(keep.ravel(), bitorder="little")
+    counts = jax.lax.population_count(packed).astype(jnp.int32)
+    ends = jnp.cumsum(counts, dtype=jnp.int32)
+    size = capacity.generate_assertion(ends[-1].astype(int)).size
+    byte = jnp.repeat(
+        jnp.arange(packed.size, dtype=jnp.int32), counts, total_repeat_length=size
+    )
+    # Each table row lists the set bit positions of a byte in ascending order.
+    bits = np.unpackbits(
+        np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little"
+    )
+    positions = jnp.asarray(
+        np.argsort(-bits.astype(np.int8), axis=1, kind="stable"), jnp.int32
+    )
+    slot = jnp.arange(size, dtype=jnp.int32)
+    rank = slot - (ends - counts)[byte]
+    flat = byte * 8 + positions[packed[byte], jnp.minimum(rank, 7)]
+    return flat, slot < ends[-1]
+
+
+def build_dense_graph(
+    neighborlist: DenseNearestNeighborList | AllDenseNearestNeighborList,
+    keys: Table[ParticleId, NeighborListPoints],
+    systems: Table[SystemId, NeighborListSystems],
+    *,
+    avg_candidates: Capacity[int] | None = None,
+    queries: Table[ParticleId, NeighborListPoints] | None,
+    queried_keys: Index[ParticleId] | None,
+) -> Edges[Literal[2]]:
+    """Filter a dense self graph before materializing its pair indices and shifts.
+
+    Symmetric searches expand each pair in both directions in the order
+    of the stable system join. All-dense skips the system join,
+    so its cross-system pairs need not have symmetric cutoffs. Keep those,
+    sparse joins and replicated images on the general path.
+    """
+    n = keys.size
+    avg_image_candidates = neighborlist.avg_image_candidates
+    width = n if avg_candidates is None else avg_candidates.size
+    backend = jax.default_backend()
+    single_precision = keys.data.positions.dtype == jnp.float32
+    # Bound the extra comparisons across systems relative to the join buffer.
+    max_expansion = 2 if backend == "cpu" and single_precision else 4
+    if (
+        queries is not None
+        or queried_keys is not None
+        or n < 2
+        or (avg_candidates is None and systems.size != 1)
+        or n > max_expansion * width
+        or avg_image_candidates.size > width
+        or n * n > jnp.iinfo(jnp.int32).max
+    ):
+        return build_radius_graph(
+            neighborlist, keys, systems, queries=queries, queried_keys=queried_keys
+        )
+
+    points = keys.data
+    cells = systems.data.cell
+    cutoffs = Table.broadcast_to(neighborlist.cutoffs, systems)
+    system = points.system.indices_in(systems.keys)
+    counts = bincount(system, length=systems.size)
+    pairs = counts * n if avg_candidates is None else counts**2
+    if avg_candidates is not None:
+        avg_candidates.multiply(n).generate_assertion(pairs.sum())
+    images = candidate_image_counts(cells, cutoffs.data).prod(axis=-1)
+    required = required_image_capacity(
+        n * width, (pairs * images).sum(), ((pairs > 0) & (images > 1)).any()
+    )
+    avg_image_candidates.multiply(n).generate_assertion(required)
+
+    frames = systems.map_data(lambda s: s.cell.frame.materialize())[points.system]
+    positions = frames.to_fractional(points.positions)
+    cutoff_sq = cutoffs[points.system] ** 2
+    inclusion = points.inclusion.indices_in(points.inclusion.keys)
+    exclusion = points.exclusion.indices_in(points.exclusion.keys)
+    valid = points.inclusion.valid_mask
+
+    # GPU float32 uses full rows to avoid the extra packing and mirroring.
+    symmetric = not (backend == "gpu" and single_precision)
+    half = n // 2
+    columns = (positions, valid, inclusion, exclusion, system)
+    if symmetric:
+        # On an odd ring each pair occurs once in a forward half. Pad even
+        # sizes with an inactive particle, then append the wraparound rows.
+        pad = 2 * half + 1 - n
+        columns = tuple(
+            jnp.concatenate([x, jnp.zeros_like(x[:pad]), x[:half]]) for x in columns
+        )
+
+    def row(i: Array) -> Array:
+        queries_xyz, active, groups, excluded, query_system = (
+            (jax.lax.dynamic_slice_in_dim(x, i + 1, half) for x in columns)
+            if symmetric
+            else columns
+        )
+        keep = valid[i] & active if symmetric else valid[i]
+        keep &= inclusion[i] == groups
+        keep &= exclusion[i] != excluded
+        if avg_candidates is not None:
+            keep &= (system[i] < systems.size) & (system[i] == query_system)
+        shifts = cells.minimum_image_shifts(positions[i] - queries_xyz)
+        dist_sq = real_distance_sq(positions[i], queries_xyz, frames[i, None], shifts)
+        hits = keep & (dist_sq < cutoff_sq[i])
+        if not symmetric:
+            return hits
+        # Rotate the half row back to original query order before mirroring.
+        return jnp.roll(jnp.pad(hits, (0, half + 1)), i + 1)[:n]
+
+    rows = jnp.arange(n)
+    if backend == "cpu" and n * half > _TILE_PAIRS:
+        forward = jax.lax.map(row, rows, batch_size=max(1, _TILE_PAIRS // half))
+    else:
+        forward = jax.vmap(row)(rows)
+    capacity = neighborlist.avg_edges.multiply(n)
+    if symmetric:
+        flat, present = _packed_indices(forward | forward.T, capacity)
+    else:
+        capacity = capacity.generate_assertion(forward.sum())
+        flat = first_true_indices(forward.ravel(), capacity.size, forward.size)
+        present = flat < forward.size
+    i, j = (flat // n).astype(int), (flat % n).astype(int)
+    indices = Index(keys.keys, jnp.stack((i, j), axis=-1), _cls=keys.cls)
+    shifts = cells.minimum_image_shifts(positions[i] - positions[j])
+    return Edges(
+        indices.apply_mask(present[:, None]),
+        jnp.where(present[:, None], shifts, 0)[:, None, :],
+    )

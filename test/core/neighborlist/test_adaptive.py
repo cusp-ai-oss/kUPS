@@ -13,6 +13,7 @@ import pytest
 
 from kups.core.cell import OrthogonalFrame, PeriodicCell
 from kups.core.data import Index
+from kups.core.lens import identity_lens
 from kups.core.neighborlist import (
     AdaptiveNeighborList,
     AllDenseNearestNeighborList,
@@ -20,6 +21,7 @@ from kups.core.neighborlist import (
     DenseNearestNeighborList,
     NeighborListCandidate,
     SelectableNeighborList,
+    UniversalNeighborlistParameters,
     all_dense_cost,
     cell_list_cost,
     dense_cost,
@@ -88,6 +90,29 @@ class TestAdaptiveNeighborList:
         nl = self._nl()
         assert isinstance(nl._choose(64, 1), DenseNearestNeighborList)
         assert isinstance(nl._choose(20_000, 1), CellListNeighborList)
+
+    @pytest.mark.parametrize(
+        "systems_count, cutoff, expected",
+        [
+            (1, 4.0, CellListNeighborList),
+            (1, 8.0, DenseNearestNeighborList),
+            (4, 4.0, CellListNeighborList),
+            (16, 4.0, DenseNearestNeighborList),
+        ],
+    )
+    def test_dispatch_uses_cell_capacity(self, systems_count, cutoff, expected):
+        n = 4096
+        length = 25 * (4 / systems_count) ** (1 / 3)
+        systems, cuts = make_systems(
+            PeriodicCell(OrthogonalFrame(jnp.full((systems_count, 3), length) * A)),
+            jnp.full(systems_count, cutoff),
+        )
+        counts = systems.set_data(jnp.full(systems_count, n // systems_count))
+        params = UniversalNeighborlistParameters.estimate(counts, systems, cuts)
+        nl = AdaptiveNeighborList.new(
+            params, identity_lens(UniversalNeighborlistParameters), cuts
+        )
+        assert isinstance(nl._choose(n, systems_count), expected)
 
     def test_augmentation_overrides_choice(self):
         # Appending a cheaper pair makes it win, demonstrating easy augmentation.

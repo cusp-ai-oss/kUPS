@@ -3,14 +3,23 @@
 
 """Unit tests for ``kups.core.neighborlist.dense`` selector and constructors."""
 
+from dataclasses import replace
+from functools import partial
+from itertools import product
+
+import jax
 import jax.numpy as jnp
+import numpy as np
+import numpy.testing as npt
 import pytest
 
 from kups.core.capacity import FixedCapacity, LensCapacity
-from kups.core.cell import PeriodicCell, TriclinicFrame
+from kups.core.cell import Cell, PeriodicCell, TriclinicFrame
 from kups.core.data import Index, Table
+from kups.core.neighborlist.all_dense import AllDenseNearestNeighborList
 from kups.core.neighborlist.dense import DenseNearestNeighborList, _dense_subselect
 from kups.core.neighborlist.parameters import UniversalNeighborlistParameters
+from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.typing import ParticleId, SystemId
 from test.units import A
 
@@ -22,6 +31,7 @@ from ._builders import (
     make_systems,
     systems_from_lvecs,
     valid_edge_set,
+    valid_ids,
     valid_pairs,
 )
 
@@ -52,6 +62,73 @@ class TestDenseSubselect:
         pairs = set(valid_pairs(candidates.key_idx, candidates.query_idx))
         # Single system of 2 particles -> all 4 ordered pairs including self.
         assert {(0, 0), (0, 1), (1, 0), (1, 1)} <= pairs
+
+
+@pytest.mark.parametrize("periodic", list(product((False, True), repeat=3)))
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_dense_preserves_edge_order_and_gradients(periodic, dtype):
+    # The last tile is partial. Systems alternate and share inclusion labels.
+    n = 183
+    rows = jnp.arange(n)
+    # Multiples of 1/64 keep gradient sums exact in any GPU scatter order.
+    positions = (
+        jnp.asarray(np.random.default_rng(5).integers(-128, 704, (n, 3)), dtype) / 64
+    )
+    points = make_lh(positions * A, rows % 2, exclusion_ids=rows // 3)
+    inclusion = Index((0, 1), (rows // 5 % 2).at[3].set(2))
+    lattice = jnp.array([[9, 0, 0], [2, 8, 0], [1, -1, 10]], dtype)
+    matrices = jnp.stack([lattice, lattice * 1.25])
+    cap = FixedCapacity(n)
+
+    def evaluate(x, vectors, *, reference):
+        particles = points.map_data(
+            lambda p: replace(p, positions=x * A, inclusion=inclusion)
+        )
+        cell = Cell.from_pbc(TriclinicFrame.from_matrix(vectors * A), periodic)
+        systems, cutoffs = make_systems(cell, jnp.array([2.0, 2.5], dtype))
+        nl = DenseNearestNeighborList(cap, FixedCapacity(16), cap, cutoffs)
+        if reference:
+            edges = build_radius_graph(
+                nl, particles, systems, queries=None, queried_keys=None
+            )
+        else:
+            edges = nl(particles, systems)
+        vectors = edges.difference_vectors(particles, systems).to(A)
+        return jnp.sum(vectors**2), edges
+
+    run = jax.value_and_grad(evaluate, (0, 1), has_aux=True)
+
+    @jax.jit
+    def compare(x, vectors):
+        return run(x, vectors, reference=False), run(x, vectors, reference=True)
+
+    jax.tree.map(
+        partial(npt.assert_array_equal, strict=True), *compare(positions, matrices)
+    )
+
+
+@pytest.mark.parametrize("n", [2, 3, 6, 8, 9, 18])
+def test_dense_full_rows_keep_both_directions_once(n: int) -> None:
+    points = make_lh(jnp.zeros((n, 3)) * A, jnp.zeros(n, int))
+    systems, cutoffs = systems_from_lvecs(jnp.eye(3)[None] * 10, jnp.ones(1))
+    cap = FixedCapacity(n)
+    edges = DenseNearestNeighborList(cap, cap, cap, cutoffs)(points, systems)
+    expected = [(i, j) for i in range(n) for j in range(n) if i != j]
+    expected.extend([(n, n)] * n)
+    npt.assert_array_equal(edges.indices.indices_in(points.keys), expected)
+    npt.assert_array_equal(edges.shifts, 0)
+
+
+def test_all_dense_keeps_cross_system_pairs_in_shared_inclusion():
+    positions = jnp.array([[0.0, 0, 0], [1.5, 0, 0], [0.5, 0, 0]])
+    points = make_lh(positions * A, jnp.array([0, 1, 0]))
+    points = points.map_data(
+        lambda p: replace(p, inclusion=Index((0,), jnp.zeros(3, int)))
+    )
+    systems, cutoffs = systems_from_lvecs(jnp.eye(3)[None] * 10, jnp.array([0.75, 2.0]))
+    cap = FixedCapacity(3)
+    edges = AllDenseNearestNeighborList(cap, cap, cutoffs)(points, systems)
+    npt.assert_array_equal(valid_ids(edges.indices), [[0, 2], [1, 0], [1, 2], [2, 0]])
 
 
 class TestFromState:

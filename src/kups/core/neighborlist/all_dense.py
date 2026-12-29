@@ -19,8 +19,8 @@ from kups.core.neighborlist.common import (
     lift_query_candidates,
     replicate_for_images,
 )
+from kups.core.neighborlist.dense import build_dense_graph
 from kups.core.neighborlist.edges import Edges
-from kups.core.neighborlist.pipeline import build_radius_graph
 from kups.core.neighborlist.types import (
     CandidateBatch,
     FractionalPoints,
@@ -181,6 +181,6 @@ class AllDenseNearestNeighborList:
                 "Performance may be degraded when using multiple systems. "
                 "Consider using DenseNearestNeighborList or CellListNeighborList instead."
             )
-        return build_radius_graph(
+        return build_dense_graph(
             self, keys, systems, queries=queries, queried_keys=queried_keys
         )
